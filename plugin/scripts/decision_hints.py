@@ -25,7 +25,9 @@ READ_SHARE_BELOW = (
 )
 SIDE_SHARE_MIN = 0.172  # H4: p90; p50 0.006, p75 0.125, p90 0.172, p95 0.193, max 0.252; about 13 of 126
 SUBAGENT_SHARE_MIN = 0.809  # H5: p90; p50 0.000, p75 0.342, p90 0.809, p95 0.858, max 0.976; about 13 of 126
-GAPS_PAST_TTL_MIN = 1  # H2: one event; 54 main-loop gaps in all, 10 with a known lifetime; session count unverified
+# H2: one event. The probe saw 54 gaps in the main loop only, 10 with a known lifetime; the hint counts the gaps of
+# every loop, so the bar of 1 is UNVERIFIED for that wider count, as is the session count.
+GAPS_PAST_TTL_MIN = 1
 # H6 (compactions) is dropped: p50 to p95 all 0, max 3, p90 under the one-event floor.
 
 MISS_SHARE = 0.05  # Claude Code's rule: shortfall over 5% of the expected read ...
@@ -55,8 +57,10 @@ class CacheRow:
 class CacheFacts:
     shortfall_tokens: float = 0.0  # summed over misses
     misses: int = 0
-    gaps_past_ttl: int = 0  # main-loop gaps past a known lifetime
-    gaps_unknown: int = 0  # main-loop gaps over 5 min where no write of the loop carried a split
+    gaps_past_ttl: int = 0  # gaps of any loop past a known lifetime
+    gaps_unknown: int = (
+        0  # gaps of any loop over 5 min with no lifetime known: no split on an earlier write nor its own
+    )
 
 
 def lifetime(created_5m: float | None, created_1h: float | None) -> float | None:
@@ -80,10 +84,13 @@ def cache_facts(rows: list[CacheRow], main_compactions: list[float], agent_compa
         split: float | None = None
         for prev, now in itertools.pairwise(loop):
             split = lifetime(prev.created_5m, prev.created_1h) or split
-            if key == MAIN_LOOP and (gap := now.t - prev.t) > TTL_5M:
-                if split is None:
+            # The lifetime of the loop's last non-zero split; with none seen yet, that of the missing request's own
+            # split (as `cache_misses._judge`); only when it has none either is it unknown.
+            life = split if split is not None else lifetime(now.created_5m, now.created_1h)
+            if (gap := now.t - prev.t) > TTL_5M:
+                if life is None:
                     facts.gaps_unknown += 1
-                elif gap > split:
+                elif gap > life:
                     facts.gaps_past_ttl += 1
             expected = prev.read + prev.created
             shortfall = expected - now.read
@@ -143,7 +150,7 @@ def hint_shortfall(s: HintInput) -> str | None:
 def hint_gaps(s: HintInput) -> str | None:
     if s.gaps_past_ttl < GAPS_PAST_TTL_MIN:
         return None
-    return f"{_count(s.gaps_past_ttl, 'main-loop gap')} longer than the cache lifetime of the last write"
+    return f"{_count(s.gaps_past_ttl, 'gap')} longer than the cache lifetime"
 
 
 def hint_read(s: HintInput) -> str | None:

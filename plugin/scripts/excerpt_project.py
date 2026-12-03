@@ -27,6 +27,7 @@ import math
 import re
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from instant_util import parse_instant
@@ -94,6 +95,7 @@ HOOK_EVENTS = frozenset(
         "unknown",
     }
 )
+REPORT_VIEWS_CAP = 16  # plugin/hooks/records.ts REPORT_VIEWS_CAP, equal by test
 # plugin/hooks/records.ts REPORT_VIEWS, equal by test.
 REPORT_VIEWS = frozenset(
     {
@@ -143,12 +145,12 @@ BUILTIN_PLUGINS = frozenset({"usage-observer"})
 BUILTIN_PROVIDERS = frozenset({"engine"})
 
 _MODEL = re.compile(
-    r"(?:claude-(?:(?:opus|sonnet|haiku)(?:-[0-9]{1,2}){1,2}|[0-9]{1,2}(?:-[0-9]{1,2})?-(?:opus|sonnet|haiku))"
+    r"(?:claude-(?:(?:opus|sonnet|haiku|fable|mythos)(?:-[0-9]{1,2}){1,2}|[0-9]{1,2}(?:-[0-9]{1,2})?-(?:opus|sonnet|haiku))"
     r"(?:-[0-9]{8}|-latest)?|opus|sonnet|haiku|opusplan)(?:\[1m\])?",
     re.ASCII,
 )
 VERSION = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2}", re.ASCII)
-_TS = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2})(?::[0-9]{2}(?:\.[0-9]{1,9})?)?Z", re.ASCII)
+_TS = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2})(?::([0-9]{2})(?:\.[0-9]{1,9})?)?Z", re.ASCII)
 
 
 # ---- pseudonyms -------------------------------------------------------------------------------------------------
@@ -178,7 +180,8 @@ def flt(_names: Names, value: object) -> object:
     if type(value) is int:
         return num(_names, value)
     if type(value) is float and math.isfinite(value) and 0 <= value <= MAX_FLOAT:
-        return round(value, 4)
+        # `+ 0.0` turns negative zero into zero: `0 <= -0.0` holds, and a reader may take it for a negative.
+        return round(value, 4) + 0.0
     return DROP
 
 
@@ -208,6 +211,17 @@ def enum(allowed: frozenset[str]) -> Any:
         if not isinstance(value, str):
             return DROP
         return value if value in allowed else "other"
+
+    return convert
+
+
+def enum_list(allowed: frozenset[str], cap: int) -> Any:
+    """A list of strings, each as `enum` reads it, cut to `cap`; anything else is dropped."""
+
+    def convert(names: Names, value: object) -> object:
+        if not isinstance(value, list):
+            return DROP
+        return [enum(allowed)(names, item) for item in value[:cap] if isinstance(item, str)]
 
     return convert
 
@@ -255,7 +269,16 @@ def ts(_names: Names, value: object) -> object:
     if not isinstance(value, str) or len(value) > 40:
         return DROP
     match = _TS.fullmatch(value)
-    return DROP if match is None else match[1] + "Z"
+    if match is None:
+        return DROP
+    # The shape alone passes 2026-13-45T99:99:99Z: the calendar and the clock must hold too.
+    try:
+        datetime.strptime(match[1], "%Y-%m-%dT%H:%M")
+    except ValueError:
+        return DROP
+    if match[2] is not None and int(match[2]) > 59:
+        return DROP
+    return match[1] + "Z"
 
 
 def _sub(table: dict[str, tuple[str, Any]]) -> Any:
@@ -358,6 +381,7 @@ KINDS: dict[str, Table] = {
         "subagent_type": ("subagent_type", opt(name("agent-type", BUILTIN_AGENT_TYPES))),
         "mcp_server": ("mcp_server", opt(name("mcp"))),
         "report_view": ("report_view", opt(enum(REPORT_VIEWS))),
+        "report_views": ("report_views", enum_list(REPORT_VIEWS, REPORT_VIEWS_CAP)),
     },
     "skill": {"skill": ("skill", opt(name("skill"))), "prompt_chars": ("prompt_chars", num)},
     "compaction": {
@@ -462,17 +486,32 @@ ALLOWED_KEYS = frozenset(
 # ---- the net ----------------------------------------------------------------------------------------------------
 
 
+_TS_OUT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}Z", re.ASCII)
+
+
+def _is_minute(text: str) -> bool:
+    try:
+        datetime.strptime(text, "%Y-%m-%dT%H:%MZ")
+    except ValueError:
+        return False
+    return True
+
+
 def _scalar_ok(value: object) -> bool:
     """Whether `value` is an allowed leaf: null, a boolean, a grammar-checked string, an exact int or float in
     range. Any other type (bytes, a subclass of int, a tuple, ...) is not."""
     if value is None or isinstance(value, bool):
         return True
     if isinstance(value, str):
-        return bool(STRING_OK.fullmatch(value))
+        if not STRING_OK.fullmatch(value):
+            return False
+        # The shape of a time (ts() output) must be a time: the net repeats the converter's calendar check.
+        return _TS_OUT.fullmatch(value) is None or _is_minute(value)
     if type(value) is int:
         return 0 <= value <= MAX_NUM
     if type(value) is float:
-        return math.isfinite(value) and 0 <= value <= MAX_FLOAT
+        # copysign: `0 <= -0.0` holds, and the converters turn negative zero into zero.
+        return math.isfinite(value) and 0 <= value <= MAX_FLOAT and math.copysign(1.0, value) > 0
     return False
 
 

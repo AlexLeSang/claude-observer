@@ -22,7 +22,6 @@ stderr, log records and every file under a temp HOME finds no foreign string, an
 from __future__ import annotations
 
 import dataclasses
-import json
 import math
 import os
 import sys
@@ -30,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_tool_report as tr
 import agent_usage_report as aur
 import project_groups as pg
 import transcript_iterator as ti
@@ -59,21 +59,16 @@ def _is_clean(path: Path, root: Path) -> bool:
     fd = ti.open_regular(path, root)  # the shared choke point; no second open path in this module
     if fd is None:
         return False
+    skipped = tr.Skipped()
     try:
         with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except (ValueError, RecursionError):
-                    return False
-                if not isinstance(parsed, dict):
-                    return False
+            for _ in ti.jsonl_records(
+                fh, skipped
+            ):  # the reports' own parse: what they drop, this file is not clean for
+                pass
     except OSError:
         return False
-    return True
+    return skipped.lines == 0
 
 
 def _inside(path: Path, directory: Path) -> bool:

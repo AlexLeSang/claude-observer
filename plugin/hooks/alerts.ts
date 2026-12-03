@@ -16,8 +16,6 @@ import { SubLabels } from './subLabels'
 const DEFAULT_SIZE_CUTOFF = 10_000_000
 // The time limit before any calibration, in hours.
 const DEFAULT_HOURS = 2
-// The time alert is checked on a tick at most this often (a step end always checks).
-export const TIME_CHECK_MS = 60_000
 const MAX_AGENTS = 200
 export const MAX_ID_CHARS = 200
 // One count of one request; anything above is not a token count (the probe's bound).
@@ -410,6 +408,21 @@ export class AlertTracker {
     return false
   }
 
+  // The one time test of `due` and `hasTimeOverdue`: the time alert has not fired (flag or mark) and the active time is
+  // past the limit.
+  private isTimeDue(id: string, a: AgentRec, limits: Limits, nowMs: number): boolean {
+    return !a.isTimeFired && !this.marks.has(id, 'time') && activeMs(a, nowMs) > limits.hours * 3_600_000
+  }
+
+  // True when a tracked, labelled agent's active time is past the limit and its time alert has not fired: the
+  // tick's cheap test (a sum per agent), so it checks on every tick and the alert fires within one tick (5 s).
+  hasTimeOverdue(limits: Limits, nowMs: number): boolean {
+    for (const [id, a] of this.agents) {
+      if (this.labels.label(id) !== undefined && this.isTimeDue(id, a, limits, nowMs)) return true
+    }
+    return false
+  }
+
   // The alerts that fire now, each marked fired so it does not fire again. `id` is returned for the caller's
   // bookkeeping only and is in no text. `only` limits the check to one agent (a step end).
   due(limits: Limits, nowMs: number, only?: string): Firing[] {
@@ -424,7 +437,7 @@ export class AlertTracker {
         this.marks.add(id, 'size')
         out.push({ id, kind: 'size', text: sizeText(label, a, limits) })
       }
-      if (!a.isTimeFired && !this.marks.has(id, 'time') && activeMs(a, nowMs) > limits.hours * 3_600_000) {
+      if (this.isTimeDue(id, a, limits, nowMs)) {
         a.isTimeFired = true
         this.marks.add(id, 'time')
         out.push({ id, kind: 'time', text: timeText(label, a, limits, nowMs) })

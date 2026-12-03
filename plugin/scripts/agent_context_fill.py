@@ -17,12 +17,14 @@ Nothing here reads transcripts or prints anything.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import sys
 from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
+from safe_name import MAX_NAME_CHARS, printable_line
 
 COMPACTION = "compaction"
 
@@ -31,13 +33,31 @@ TRIGGERS = ("auto", "manual")  # what Claude Code records as a compaction's trig
 OTHER_TRIGGER = "other"
 
 
-def text_of(value: object, default: str = "?") -> str:
+UNCUT_LIMIT = 4  # an uncut key longer than this many name caps is kept as a prefix and a digest
+
+
+def text_of(value: object, default: str = "?", *, cut: bool = True) -> str:
     """`value` as a label: each non-printable character (control characters, line and paragraph
-    separators) becomes `?`, so no record can break a table row or send a terminal escape."""
+    separators) becomes `?`, so no record can break a table row or send a terminal escape, and one over
+    `safe_name.MAX_NAME_CHARS` is cut with an ellipsis so it cannot take a row's width. `cut=False` keeps the
+    whole text, for a session, prompt or agent id that groups rows (two ids that differ only after the cap must stay
+    two); the view cuts it where it prints."""
     if value is None:
         return default
     text = tr.encodable(str(value))
-    return text if text.isprintable() else "".join(c if c.isprintable() else "?" for c in text)
+    text = printable_line(text)
+    if cut and len(text) > MAX_NAME_CHARS:
+        return text[: MAX_NAME_CHARS - 1] + "\u2026"
+    if not cut and len(text) > UNCUT_LIMIT * MAX_NAME_CHARS:
+        # a key kept whole would grow memory with the capture: a bounded prefix plus a digest of the whole text
+        digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+        return f"{text[:MAX_NAME_CHARS]}#{digest}"
+    return text
+
+
+def label_of(value: object) -> str | None:
+    """`text_of` for an optional field (an effort, a stop reason): None stays None."""
+    return None if value is None else text_of(value)
 
 
 def trigger_of(value: object) -> str:
@@ -77,17 +97,17 @@ def sample_of(record: dict[str, Any]) -> Sample | None:
         percent = tokens / window * 100
     if percent is None:
         return None
-    return Sample(text_of(record.get("session")), text_of(record.get("ts"), ""), tokens, window, percent)
+    return Sample(text_of(record.get("session"), cut=False), text_of(record.get("ts"), ""), tokens, window, percent)
 
 
 def agent_of(value: object) -> str | None:
     """The compacting agent; absent, null or empty is the main loop, as for OTel events."""
-    return text_of(value) if value else None
+    return text_of(value, cut=False) if value else None
 
 
 def native_compaction_of(record: dict[str, Any]) -> Compaction:
     return Compaction(
-        text_of(record.get("session")),
+        text_of(record.get("session"), cut=False),
         text_of(record.get("ts"), ""),
         trigger_of(record.get("trigger")),
         tr.as_number(record.get("tokens_before")),
@@ -99,7 +119,7 @@ def native_compaction_of(record: dict[str, Any]) -> Compaction:
 
 def event_compaction_of(attrs: dict[str, Any]) -> Compaction:
     return Compaction(
-        text_of(attrs.get("session.id")),
+        text_of(attrs.get("session.id"), cut=False),
         text_of(attrs.get("event.timestamp"), ""),
         trigger_of(attrs.get("trigger")),
         tr.as_number(attrs.get("pre_tokens")),

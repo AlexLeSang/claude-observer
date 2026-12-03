@@ -47,6 +47,7 @@ from agent_context_fill import (
     text_of,
 )
 from agent_iteration_report import MAIN_SOURCES, as_int, format_table, plural, unreadable_note, with_unreadable
+from agent_usage_report import instant_key
 
 if TYPE_CHECKING:
     from agent_telemetry import ProjectFilter
@@ -89,8 +90,8 @@ def _event_follower(attrs: dict[str, Any]) -> Follower | None:
     if source not in MAIN_SOURCES or attrs.get("agent.name"):
         return None
     return Follower(
-        text_of(attrs.get("session.id")),
-        text_of(attrs.get("prompt.id")),
+        text_of(attrs.get("session.id"), cut=False),
+        text_of(attrs.get("prompt.id"), cut=False),
         text_of(attrs.get("event.timestamp"), ""),
         tr.as_number(attrs.get("cache_creation_tokens")) or 0.0,
         tr.as_number(attrs.get("cache_read_tokens")) or 0.0,
@@ -104,8 +105,8 @@ def _native_follower(record: dict[str, Any]) -> Follower | None:
     usage = record.get("usage")
     usage = usage if isinstance(usage, dict) else {}
     return Follower(
-        text_of(record.get("session")),
-        text_of(record.get("prompt")),
+        text_of(record.get("session"), cut=False),
+        text_of(record.get("prompt"), cut=False),
         text_of(record.get("ts"), ""),
         tr.as_number(usage.get("cache_creation_input_tokens")) or 0.0,
         tr.as_number(usage.get("cache_read_input_tokens")) or 0.0,
@@ -197,28 +198,32 @@ class ContextReport:
 
 
 def _next_request(compaction: Compaction, followers: list[Follower]) -> Follower | None:
-    later = [f for f in followers if f.session == compaction.session and f.timestamp >= compaction.timestamp]
-    return min(later, key=lambda f: f.timestamp, default=None)
+    later = [
+        f
+        for f in followers
+        if f.session == compaction.session and instant_key(f.timestamp) >= instant_key(compaction.timestamp)
+    ]
+    return min(later, key=lambda f: instant_key(f.timestamp), default=None)
 
 
 def build_report(capture: Capture) -> ContextReport:
     sessions: dict[str, SessionFill] = {}
-    for sample in sorted(capture.samples, key=lambda s: s.timestamp):
+    for sample in sorted(capture.samples, key=lambda s: instant_key(s.timestamp)):
         fill = sessions.setdefault(sample.session, SessionFill(sample.session))
         fill.samples.append(sample)
-        fill.last = max(fill.last, sample.timestamp)
+        fill.last = max(fill.last, sample.timestamp, key=instant_key)
     compactions = select_compactions(capture.native, capture.events)
     for compaction in compactions:
         fill = sessions.setdefault(compaction.session, SessionFill(compaction.session))
-        fill.last = max(fill.last, compaction.timestamp)
+        fill.last = max(fill.last, compaction.timestamp, key=instant_key)
     main, sub = count_compactions(compactions)
     for fill in sessions.values():
         fill.compactions = main.get(fill.session, 0)
         fill.subagent_compactions = sub.get(fill.session, 0)
-    ordered = sorted(sessions.values(), key=lambda s: (s.last, s.session), reverse=True)
+    ordered = sorted(sessions.values(), key=lambda s: (instant_key(s.last), s.session), reverse=True)
     # The next main-loop request only rebuilds the cache after a main-loop compaction.
     recreations = [Recreation(c, _next_request(c, capture.followers)) for c in compactions if c.agent is None]
-    recreations.sort(key=lambda r: (r.compaction.timestamp, r.compaction.session), reverse=True)
+    recreations.sort(key=lambda r: (instant_key(r.compaction.timestamp), r.compaction.session), reverse=True)
     return ContextReport(ordered, recreations, capture.left_out, capture.unreadable)
 
 

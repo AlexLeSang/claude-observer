@@ -28,8 +28,10 @@ from pathlib import Path
 from typing import IO, Any
 from zoneinfo import ZoneInfo, available_timezones
 
+import agent_tool_report as tr
 import project_groups as pg
 import quota_totals as qt
+import regular_file as rf
 
 UTC = timezone.utc
 WEEK = timedelta(days=7)
@@ -202,15 +204,24 @@ def parse_reading(row: object) -> Reading | None:
         return None
 
 
+def _open_readings(path: Path) -> int | None:
+    """An fd for the readings file, None when it does not exist. A link, FIFO, device or directory raises `OSError`
+    (the callers print a fixed message) without being opened for a blocking read."""
+    try:
+        return rf.open_regular_if_present(path)
+    except OSError:
+        raise OSError("the readings file is not a regular file") from None
+
+
 def load_readings(path: Path) -> tuple[list[Reading], int]:
-    """Valid readings in file order and the count of skipped lines (torn, non-JSON, invalid, over-long)."""
+    """Valid readings in file order and the count of skipped lines (torn, non-JSON, invalid, over-long). A missing
+    file has none; a link, FIFO, device or directory raises `OSError` without opening it."""
     readings: list[Reading] = []
     skipped = 0
-    try:
-        handle = path.open("rb")
-    except FileNotFoundError:
+    fd = _open_readings(path)
+    if fd is None:
         return readings, skipped
-    with handle:
+    with os.fdopen(fd, "rb") as handle:
         while True:
             raw = handle.readline(MAX_LINE_BYTES + 1)
             if not raw:
@@ -399,7 +410,11 @@ def default_totals_fn() -> TotalsFn:
         roots = pg.known_roots(names)
         key = pg.this_project(Path.cwd(), roots, overrides, root)
         mine = [root / n for n in names if pg.group_of(n, roots, overrides) == key]
-        return Totals(everything.eq, qt.project_eq(mine, since, until).eq, everything.skipped)
+        counted = tr.rejected_count()
+        project = qt.project_eq(mine, since, until)
+        # this project's directories are among all of them: a value refused in both passes counts once
+        tr.forget_rejected_since(counted)
+        return Totals(everything.eq, project.eq, everything.skipped)
 
     return fetch
 
@@ -464,10 +479,14 @@ def cmd_add(args: argparse.Namespace, totals_fn: TotalsFn | None, stdin: IO[str]
     else:
         fields = _fields_from_flags(args)
     fetch = totals_fn if totals_fn is not None else default_totals_fn()
+    tr.reset_rejected()
     line, skipped = build_line(fields, ts, "text" if args.from_text else "flags", fetch)
     append_line(readings_path(), line)
     if skipped:
         print(f"{skipped} file(s) skipped in transcripts", file=sys.stderr)
+    note = tr.rejected_note("transcripts")
+    if note:
+        print(note, file=sys.stderr)
     return 0
 
 

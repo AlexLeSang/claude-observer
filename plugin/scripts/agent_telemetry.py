@@ -25,7 +25,8 @@ sets the rows per list. Both views live in agent_tool_report.py.
 `report --iterations` prints iterations (model requests in an agent's loop,
 each with its tool calls) per run (main loop per prompt, or one subagent) by
 agent type, model, task and session, the busiest runs, outliers, repeated
-failing calls and side requests; it lives in agent_iteration_report.py.
+failing calls and side requests (also split by kind, session and model; `--json` prints that split as a
+document); it lives in agent_iteration_report.py.
 `report --prompts` ranks the costliest prompts, each with the cost of the subagents it dispatched rolled up
 through the plugin's agent_spawn records (`--json` for a document); it lives in agent_prompt_report.py.
 `report --subagents` regroups the same runs by subagent (agent type: main loop or
@@ -46,12 +47,16 @@ against the first request's input tokens (see agent_fixed_context_report.py).
 trigger, the tokens of the prompts that activated each skill, each skill's
 load overhead (plugin capture only) and the sessions with activations; redacted `custom_skill` names are recovered from
 the usage-observer plugin's records and the project's transcripts. It lives in
-agent_skill_report.py.
+agent_skill_report.py. With `--json` it prints one document (`view`, `skills`, `attribution`, `overhead`,
+`sessions`, the Notes counts; `null` where the text prints `-`).
 `report --friction [--json]` prints failing hook executions per hook_name and tool error signatures
 recurring across sessions (tool name and error kind only, never error text), with a scope line on every run.
 
 `report --plugins` prints plugin inventory, version drift, installs, session
 cost with and without each plugin and hook overhead (see agent_plugin_report.py).
+`report --unused` lists each skill, plugin and MCP server listed in context with its activations in the
+`--since`/`--until` window and its estimated fixed-context cost per session, never-activated
+first; `--json` prints a document (see agent_unused_report.py).
 `report --sessions` prints one row per session: cost, tokens, cache share, models
 and effort, iterations, side-request share, peak context and compactions (see
 agent_session_report.py).
@@ -73,11 +78,12 @@ Usage:
     scripts/agent_telemetry.py report --subagents
     scripts/agent_telemetry.py report --reasoning
     scripts/agent_telemetry.py report --context
-    scripts/agent_telemetry.py report --models
+    scripts/agent_telemetry.py report --models [--since T] [--until T]
     scripts/agent_telemetry.py report --fixed-context
     scripts/agent_telemetry.py report --skills
     scripts/agent_telemetry.py report --plugins
-    scripts/agent_telemetry.py report --sessions
+    scripts/agent_telemetry.py report --unused [--since T] [--until T] [--json]
+    scripts/agent_telemetry.py report --sessions [--since T] [--until T]
     scripts/agent_telemetry.py report --digest
     scripts/agent_telemetry.py report --project <name>   # another project's label
     scripts/agent_telemetry.py report --all-projects     # every project, with a warning
@@ -87,8 +93,8 @@ An old receiver capture mixes every project on the machine. Its records carry
 .claude/settings.json, and `report` filters on it, falling back
 to session.id -> transcript lookup for unlabelled records. A report reads only
 the current project's data: without `--project` it takes the label from the
-nearest .claude/settings.json at or above the cwd (one owned by another user
-is ignored), and with no label it fails
+nearest .claude/settings.json at or above the cwd (one owned by another user, or
+writable by its group or by others, is ignored), and with no label it fails
 rather than reading the whole capture. `--all-projects` reads everything and
 prints a warning line first.
 
@@ -104,6 +110,7 @@ import argparse
 import contextlib
 import errno
 import json
+import math
 import os
 import re
 import secrets
@@ -116,7 +123,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from capture_paths import default_plugin_capture
-from safe_name import agent_label, positive_int
+from regular_file import open_regular_fd
+from safe_name import agent_label, clean_name, model_label, positive_int, printable_line
 
 try:
     import fcntl
@@ -127,6 +135,7 @@ except ImportError:  # no flock (Windows): appenders run unlocked, as before
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+    from typing import TextIO
 
 # The old OTLP receiver's capture. Only the old-capture tools (scrub_capture, split_capture)
 # default to it; the receiver is gone.
@@ -240,9 +249,12 @@ class ProjectFilter:
         cwd = Path.cwd().resolve()
         root = project_root_for_label(cwd, project)
         # No valid label declared here: the cwd's own transcripts stand in for the project's.
+        nearest = next((label for _, label in _settings_labels(cwd)), None)
         self.fallback_root = (
-            cwd if root == cwd and project_dir is None and not project_label_from_settings(cwd) else None
+            cwd if root == cwd and project_dir is None and not (nearest is not None and valid_label(nearest)) else None
         )
+        # A label is declared but fails the charset check: said so, not "no label declared".
+        self.label_invalid = nearest is not None and not valid_label(nearest)
         if project_dir is None:
             # Imported here, not at module top, so the append path
             # keeps depending on this file alone.
@@ -261,7 +273,10 @@ class ProjectFilter:
     def _sessions_under(project_dir: Path) -> frozenset[str]:
         # Listed once up front: a per-point filesystem lookup over a capture of
         # hundreds of MB would dominate the report's runtime.
-        dirs = [project_dir, *project_dir.parent.glob(f"{project_dir.name}--claude-worktrees-*")]
+        # Imported here, not at module top, as `default_project_dir` above is: the append path needs this file alone.
+        from project_groups import worktree_siblings
+
+        dirs = [project_dir, *worktree_siblings(project_dir)]
         sessions: set[str] = set()
         for directory in dirs:
             if not directory.is_dir():
@@ -291,7 +306,10 @@ class ProjectFilter:
             f"{self.kept_by_session} by session; dropped {self.dropped}"
         )
         if self.fallback_root is not None:
-            line += f"; session fallback: {self.fallback_root} (no label declared)"
+            # the directory's cleaned name only: a path is the user's own text, and a name can carry escapes
+            where = clean_name(self.fallback_root.name) or "?"
+            why = "the declared label is not valid" if self.label_invalid else "no label declared"
+            line += f"; session fallback: {where} ({why})"
         return line
 
 
@@ -309,6 +327,10 @@ SETTINGS_UNTRUSTED_MODE = stat.S_IWGRP | stat.S_IWOTH  # 0o022: a file others ca
 SETTINGS_MAX_BYTES = 1 << 20  # a real settings.json is a few KB; a bigger file is read as no label
 
 
+class _WritableSettingsError(PermissionError):
+    """A settings file we own but group or others can write (carries its mode for the hint)."""
+
+
 def _read_trusted_settings(directory: Path) -> object:
     """The parsed `<directory>/.claude/settings.json`, or raises OSError/ValueError.
 
@@ -323,8 +345,10 @@ def _read_trusted_settings(directory: Path) -> object:
     fd = os.open(directory / ".claude" / "settings.json", os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_mode & SETTINGS_UNTRUSTED_MODE:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != uid:
             raise PermissionError(directory)
+        if info.st_mode & SETTINGS_UNTRUSTED_MODE:
+            raise _WritableSettingsError(directory, stat.S_IMODE(info.st_mode))
         with os.fdopen(fd, "rb", closefd=False) as handle:
             data = handle.read(SETTINGS_MAX_BYTES + 1)
     finally:
@@ -364,6 +388,25 @@ def _settings_labels(start: Path) -> Iterator[tuple[Path, str]]:
                 break
 
 
+def writable_settings_skipped(start: Path) -> tuple[Path, int] | None:
+    """(settings file, mode) of the nearest `.claude/settings.json` at or above `start` that the lookup skipped only
+    because group or others can write it (we own it), else None. The same walk as `_settings_labels`."""
+    try:
+        home: Path | None = Path.home().resolve()
+    except (RuntimeError, OSError):
+        home = None
+    for directory in (start, *start.parents):
+        if directory == home:
+            break
+        try:
+            _read_trusted_settings(directory)
+        except _WritableSettingsError as error:
+            return directory / ".claude" / "settings.json", error.args[1]
+        except (OSError, ValueError, RecursionError):
+            continue
+    return None
+
+
 def valid_label(label: str) -> bool:
     """Labels are printed in the summary line: letters, digits, `.`, `_`, `-`, 1-64 chars,
     so no control or escape characters, spaces or non-ASCII."""
@@ -398,8 +441,11 @@ def project_root_for_label(start: Path, project: str) -> Path | None:
     return next((directory for directory, label in declared if label == project), None)
 
 
-def aggregate(capture: Path, project_filter: ProjectFilter | None = None) -> dict[tuple[str, str], dict[str, int]]:
-    """Sum token counts per (agent, model), keyed by token type.
+def aggregate(
+    capture: Path, project_filter: ProjectFilter | None = None, skipped: Any = None
+) -> dict[tuple[str, str], dict[str, int]]:
+    """Sum token counts per (agent, model), keyed by token type. A line that is not a JSON object is counted in
+    `skipped.lines` (an `agent_tool_report.Skipped`), when given.
 
     claude_code.token.usage is exported with `aggregationTemporality: 1`
     (DELTA), so each payload carries the increment since the previous export and
@@ -414,15 +460,17 @@ def aggregate(capture: Path, project_filter: ProjectFilter | None = None) -> dic
         try:
             record = json.loads(line)
         except (ValueError, RecursionError):  # a bare ValueError: an integer past the digit limit
-            continue
+            record = None
         if not isinstance(record, dict):
+            if skipped is not None:
+                skipped.lines += 1
             continue
         for attrs, value in iter_token_points(record.get("payload")):
             if project_filter is not None and not project_filter.keep(attrs):
                 continue
             agent = agent_label(attrs.get("agent.name"), MAIN_SESSION)
-            model = str(attrs.get("model") or "?")
-            token_type = str(attrs.get("type") or "unknown")
+            model = model_label(str(attrs.get("model") or "?"))
+            token_type = model_label(str(attrs.get("type") or "unknown"))
             totals[(agent, model)][token_type] += int(value)
     return totals
 
@@ -547,9 +595,13 @@ def iter_capture_lines(capture: Path) -> Iterator[str]:
     """
     seen: set[tuple[Any, Any]] = set()
     for path in [*rotated_captures(capture), capture]:
-        if not path.is_file():
-            continue
-        with path.open(encoding="utf-8", errors="replace") as handle:
+        try:  # one open that checks the type on the descriptor: an is_file() look first leaves a swap window
+            fd = open_regular_fd(path)
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.EINVAL, errno.EISDIR, errno.ELOOP, errno.ENOTDIR):
+                continue  # missing, not a regular file (a FIFO, a directory) or a link loop: not history
+            raise
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 if '"seq"' in line and _is_repeat(line, seen):
                     continue
@@ -723,7 +775,7 @@ def _rotation_claim(capture: Path) -> Iterator[bool]:
     from a killed process stops rotation for at most 60 s (see below), never the append. The claim
     holds a nonce and is released only if it still holds ours. A stale claim (see
     `_ROTATION_CLAIM_STALE_SECONDS`) is broken by `_break_stale_claim`. Where the claim cannot be
-    created at all (read-only directory) the rotation runs unguarded, as before.
+    created at all (read-only directory, no space) the rotation is skipped with a warning, never run unguarded.
     """
     claim = capture.with_name(capture.name + ".rotating")
     nonce = secrets.token_hex(8)
@@ -740,13 +792,24 @@ def _rotation_claim(capture: Path) -> Iterator[bool]:
                 break
             _break_stale_claim(claim, found)
             continue
-        except OSError:
-            yield True  # no claim possible here: rotate unguarded, as before the claim existed
+        except OSError as error:
+            # No claim possible here (full file table, no space, read-only): an unguarded rotation could race
+            # another and lose whole rotated files, so skip it. The record is still written; the file grows.
+            _warn_once("claiming the rotation", error)
+            yield False
             return
         with os.fdopen(fd, "w") as handle:
             handle.write(nonce)
         held = True
         break
+    else:
+        # Three tries ended with no claim and no fresh claim held by another: a stale claim that cannot be removed
+        # (a directory, a foreign owner) or a guard that stays held. Rotation never runs, so say so once.
+        _warn_once(
+            "clearing a stale rotation claim",
+            OSError(errno.EEXIST, "stale claim"),
+            "rotation is skipped and the capture keeps growing until the claim is removed",
+        )
     try:
         yield held
     finally:
@@ -757,7 +820,7 @@ def _rotation_claim(capture: Path) -> Iterator[bool]:
 def _release_claim(claim: Path, nonce: str) -> None:
     """Unlink `claim` only if it still holds our nonce (a stolen-and-replaced claim is not ours)."""
     try:
-        fd = os.open(claim, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = open_regular_fd(claim, follow=False)  # a FIFO at the claim name must not block the release
         with os.fdopen(fd) as handle:
             mine = handle.read() == nonce
         if mine:
@@ -828,9 +891,11 @@ def _report_tools(
     project_dir: Path | None,
 ) -> int:
     # Imported here so this file keeps depending on the standard library alone.
+    import agent_iteration_report as iteration_report
     import agent_tool_report as tool_report
 
     events = tool_report.load_events(capture, project_filter)
+    transcript_lines = tool_report.Skipped()
     if project_filter is not None:
         print(project_filter.summary())
     views = []
@@ -838,7 +903,14 @@ def _report_tools(
         summary = tool_report.summarize(events)
         views.append(tool_report.format_tool_report(summary, args.by_session, args.limit))
     if args.failures:
-        views.append(tool_report.format_failures(events, _transcript_dir(project_filter, project_dir), args.limit))
+        views.append(
+            tool_report.format_failures(
+                events, _transcript_dir(project_filter, project_dir), args.limit, transcript_lines
+            )
+        )
+    notes = iteration_report.unreadable_notes(events.unreadable, transcript_lines.lines, transcript_lines.links)
+    if notes:
+        views.append("\n".join(["Notes", *notes]))
     print("\n\n".join(views))
     return 0
 
@@ -862,11 +934,12 @@ def _report_friction(
     return 0
 
 
-def _print_undated(undated: int) -> None:
+def _print_undated(undated: int, file: TextIO | None = None) -> None:
     if undated:
         print(
             f"{undated} records have no usable timestamp, so the --since/--until window kept them "
-            "(they cannot be placed in time)."
+            "(they cannot be placed in time).",
+            file=file,
         )
 
 
@@ -885,11 +958,14 @@ def _report_iterations(
     loaded, undated = iteration_report.filter_window(
         iteration_report.load_capture(capture, project_filter), since, until
     )
-    if project_filter is not None:
-        print(project_filter.summary())
+    if project_filter is not None:  # stdout stays one JSON document: with --json the summary goes to stderr
+        print(project_filter.summary(), file=sys.stderr if args.json else sys.stdout)
     report = iteration_report.build_report(loaded, _transcript_dir(project_filter, project_dir))
-    print(iteration_report.format_report(report, args.limit))
-    _print_undated(undated)
+    if args.json:
+        print(json.dumps(iteration_report.report_json(report), indent=2))
+    else:
+        print(iteration_report.format_report(report, args.limit))
+    _print_undated(undated, sys.stderr if args.json else sys.stdout)
     return 0
 
 
@@ -910,10 +986,13 @@ def _report_subagents(
         iteration_report.load_capture(capture, project_filter), since, until
     )
     if project_filter is not None:
-        print(project_filter.summary())
+        print(project_filter.summary(), file=sys.stderr if args.json else sys.stdout)
     report = iteration_report.build_report(loaded, _transcript_dir(project_filter, project_dir))
-    print(subagent_report.format_report(report, args.limit))
-    _print_undated(undated)
+    if args.json:
+        print(json.dumps(subagent_report.report_json(report, args.limit), indent=2))
+    else:
+        print(subagent_report.format_report(report, args.limit))
+    _print_undated(undated, sys.stderr if args.json else sys.stdout)
     return 0
 
 
@@ -957,11 +1036,17 @@ def _report_models(
 ) -> int:
     # Imported here so this file keeps depending on the standard library alone.
     import agent_model_report as model_report
+    import agent_session_report as session_report
+    import agent_usage_report as usage_report
 
-    report = model_report.build_report(model_report.load_capture(capture, project_filter))
+    since, _ = usage_report.parse_cli_timestamp(args.since)
+    until, _ = usage_report.parse_cli_timestamp(args.until)
+    loaded, undated = session_report.filter_window(model_report.load_capture(capture, project_filter), since, until)
+    before, after = session_report.window_lines(args.since, args.until, undated)
+    report = model_report.build_report(loaded)
     if project_filter is not None:
         print(project_filter.summary())
-    print(model_report.format_report(report, args.limit))
+    print("\n".join([*before, model_report.format_report(report, args.limit), *after]))
     return 0
 
 
@@ -989,6 +1074,14 @@ def _report_skills(
     # Imported here so this file keeps depending on the standard library alone.
     import agent_skill_report as skill_report
 
+    if args.json:  # stdout stays one JSON document: the project summary goes to stderr
+        document = skill_report.build_json(
+            capture, project_filter, _transcript_dir(project_filter, project_dir), args.limit
+        )
+        if project_filter is not None:  # after the build: the counts are only in once the capture was read
+            print(project_filter.summary(), file=sys.stderr)
+        print(json.dumps(document, indent=2))
+        return 0
     report = skill_report.build_report(
         capture, project_filter, _transcript_dir(project_filter, project_dir), args.limit
     )
@@ -998,7 +1091,42 @@ def _report_skills(
     return 0
 
 
+def _report_unused(
+    args: argparse.Namespace,
+    capture: Path,
+    project_filter: ProjectFilter | None,
+    project_dir: Path | None,
+) -> int:
+    # Imported here so this file keeps depending on the standard library alone.
+    import agent_plugin_report as plugin_report
+    import agent_unused_report as unused_report
+    import agent_usage_report as usage_report
+
+    since, _ = usage_report.parse_cli_timestamp(args.since)
+    until, _ = usage_report.parse_cli_timestamp(args.until)
+    root = project_filter.root if project_filter else Path.cwd()
+    report = unused_report.build_report(
+        capture,
+        project_filter,
+        plugin_report.claude_config_dir(),
+        root,
+        since,
+        until,
+        args.since,
+        args.until,
+        _transcript_dir(project_filter, project_dir),
+    )
+    if project_filter is not None:  # stdout stays one JSON document: with --json the summary goes to stderr
+        print(project_filter.summary(), file=sys.stderr if args.json else sys.stdout)
+    if args.json:
+        print(json.dumps(unused_report.report_json(report), indent=2))
+    else:
+        print(unused_report.format_report(report))
+    return 0
+
+
 def _report_plugins(
+    args: argparse.Namespace,
     capture: Path,
     project_filter: ProjectFilter | None,
     project_dir: Path | None,
@@ -1006,6 +1134,12 @@ def _report_plugins(
     # Imported here so this file keeps depending on the standard library alone.
     import agent_plugin_report as plugin_report
 
+    if args.json:  # stdout stays one JSON document: the project summary goes to stderr
+        document = plugin_report.build_json(capture, project_filter, _transcript_dir(project_filter, project_dir))
+        if project_filter is not None:  # after the build: the counts are only in once the capture was read
+            print(project_filter.summary(), file=sys.stderr)
+        print(json.dumps(document, indent=2))
+        return 0
     report = plugin_report.build_report(capture, project_filter, _transcript_dir(project_filter, project_dir))
     if project_filter is not None:
         print(project_filter.summary())
@@ -1020,11 +1154,28 @@ def _report_sessions(
 ) -> int:
     # Imported here so this file keeps depending on the standard library alone.
     import agent_session_report as session_report
+    import agent_usage_report as usage_report
 
-    report = session_report.build_report(session_report.load_capture(capture, project_filter))
+    since, _ = usage_report.parse_cli_timestamp(args.since)
+    until, _ = usage_report.parse_cli_timestamp(args.until)
+    loaded, undated = session_report.filter_window(session_report.load_capture(capture, project_filter), since, until)
+    before, after = session_report.window_lines(args.since, args.until, undated)
+    report = session_report.build_report(loaded)
+    if args.json:  # stdout stays one JSON document: the project summary goes to stderr
+        if project_filter is not None:
+            print(project_filter.summary(), file=sys.stderr)
+        window = None
+        if args.since is not None or args.until is not None:
+            window = {
+                "since": None if args.since is None else printable_line(args.since),
+                "until": None if args.until is None else printable_line(args.until),
+                "undated_requests": undated,
+            }
+        print(json.dumps(session_report.report_json(report, args.limit, window), indent=2))
+        return 0
     if project_filter is not None:
         print(project_filter.summary())
-    print(session_report.format_report(report, args.limit))
+    print("\n".join([*before, session_report.format_report(report, args.limit), *after]))
     return 0
 
 
@@ -1119,7 +1270,9 @@ def _report_tickets(
     if args.board and not (Path(args.board) / "tasks").is_dir():
         print("--board: no tasks directory under the given path, so every status is '?'", file=sys.stderr)
     loaded, undated = session_report.filter_window(session_report.load_capture(capture, project_filter), since, until)
-    report = ticket_report.build_report(loaded, _transcript_dir(project_filter, project_dir), board)
+    report = ticket_report.build_report(
+        loaded, _transcript_dir(project_filter, project_dir), board, budget_seconds=args.scan_seconds
+    )
     if project_filter is not None:
         print(project_filter.summary())
     window = ticket_report.window_label(since, until, args.since, args.until)
@@ -1132,7 +1285,10 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     tool_report.reset_rejected()
     status = _cmd_report(args)
-    note = tool_report.rejected_note()
+    # --reasoning reads the counts from transcripts and the request cost from the capture
+    # (the views that override it, --digest --tickets --sessions, print first; the other pairs are refused)
+    reads_transcripts = args.reasoning and not (args.digest or args.tickets or args.sessions)
+    note = tool_report.rejected_note("transcripts and capture" if reads_transcripts else "capture")
     if note:
         print(note, file=sys.stderr if args.json else sys.stdout)
     return status
@@ -1155,6 +1311,7 @@ def _view_conflict(args: argparse.Namespace) -> str | None:
         ("--fixed-context", args.fixed_context),
         ("--skills", args.skills),
         ("--plugins", args.plugins),
+        ("--unused", args.unused),
         ("--friction", args.friction),
     ]
     chosen = [name for name, on in views if on]
@@ -1168,18 +1325,23 @@ def _view_conflict(args: argparse.Namespace) -> str | None:
 
 def _option_misuse(args: argparse.Namespace) -> str | None:
     """Why `--since`/`--until`, `--days`, `--last-session` or `--out` cannot be used with the chosen view, or None."""
-    # _cmd_report picks --digest, --tickets, --sessions, --iterations, --subagents in that order, so
-    # --sessions hides the window from --iterations and --subagents.
+    # _cmd_report picks --digest, --tickets, --sessions, --prompts, --iterations, --subagents in that order and
+    # windows the one it picks; --models, --unused and the others pair with them only where _view_conflict allows.
     windowed = (
-        args.tickets or args.digest or (not args.sessions and (args.iterations or args.subagents or args.prompts))
+        args.tickets
+        or args.digest
+        or args.sessions
+        or args.iterations
+        or args.subagents
+        or args.prompts
+        or args.unused
+        or args.models
     )
     if (args.since is not None or args.until is not None) and not windowed:
-        if args.sessions and (args.iterations or args.subagents or args.prompts):
-            return (
-                "--since and --until do not apply to --sessions, which takes precedence over --prompts, --subagents "
-                "and --iterations; drop --sessions to window those"
-            )
-        return "--since and --until only apply to --tickets, --digest, --iterations, --subagents and --prompts"
+        return (
+            "--since and --until only apply to --tickets, --digest, --sessions, --models, --iterations, --subagents, "
+            "--prompts and --unused"
+        )
     if (args.days is not None or args.last_session or args.out) and not args.digest:
         return "--days, --last-session and --out only apply to --digest"
     if args.last_session and (args.days is not None or args.since is not None or args.until is not None):
@@ -1213,9 +1375,58 @@ def _usage_error(args: argparse.Namespace) -> str | None:
     """The first flag misuse, or None."""
     if args.board and not args.tickets:
         return "--board only applies to --tickets"
-    if args.json and (args.digest or args.tickets or args.sessions or not (args.friction or args.prompts)):
-        return "--json only applies to --friction and --prompts"  # not to a view that overrides them
+    if args.scan_seconds is not None and not args.tickets:
+        return "--scan-seconds only applies to --tickets"
+    # --sessions overrides every other view, so with --json it must stand alone: no other view's flag may be
+    # silently overridden by a document of a view the operator did not ask --json for.
+    sessions_with_another_view = args.sessions and any(
+        (
+            args.friction,
+            args.prompts,
+            args.iterations,
+            args.subagents,
+            args.plugins,
+            args.unused,
+            args.skills,
+            args.reasoning,
+            args.context,
+            args.models,
+            args.fixed_context,
+            args.tools,
+            args.failures,
+            args.by_session,
+        )
+    )
+    if args.json and (
+        args.digest
+        or args.tickets
+        or sessions_with_another_view
+        or not (
+            args.friction
+            or args.prompts
+            or args.iterations
+            or args.subagents
+            or args.plugins
+            or args.unused
+            or args.skills
+            or args.sessions
+        )
+    ):
+        return (
+            "--json only applies to --friction, --prompts, --iterations, --subagents, --plugins, --unused, --skills"
+            " and --sessions"  # not to a view that overrides them
+        )
     return _window_error(args)
+
+
+def _writable_hint(start: Path) -> str:
+    """` <file> is group- or world-writable ...` when the lookup skipped a settings file for its mode (a umask 002
+    default makes 0o664), else an empty string."""
+    skipped = writable_settings_skipped(start)
+    if skipped is None:
+        return ""
+    path, mode = skipped
+    return f" {printable_line(str(path))} is group- or world-writable (mode {mode:o}) and was skipped; run `chmod g-w,o-w` on it."
 
 
 def _project_label(args: argparse.Namespace) -> tuple[str | None, str | None]:
@@ -1230,22 +1441,25 @@ def _project_label(args: argparse.Namespace) -> tuple[str | None, str | None]:
     if rejected is not None:
         rejected_dir, rejected_label = rejected
         return None, (
-            f"project label {rejected_label!r} in {rejected_dir / '.claude' / 'settings.json'} is not allowed: use 1-64 letters, "
+            f"project label {rejected_label!r} in {printable_line(str(rejected_dir / '.claude' / 'settings.json'))} is not allowed: use 1-64 letters, "
             "digits, '.', '_' or '-' (percent-encoding is decoded first). Fix OTEL_RESOURCE_ATTRIBUTES "
             "or pass --project <name>."
         )
     if not args.all_projects_if_unlabelled:
-        return None, f"no project label found for {Path.cwd()}. {SETTINGS_FIX}"
+        return (
+            None,
+            f"no project label found for {printable_line(str(Path.cwd()))}. {SETTINGS_FIX}{_writable_hint(Path.cwd())}",
+        )
     return None, None
 
 
 def _capture_problem(capture: Path) -> list[str]:
     """The lines to print when `capture` cannot be read as a capture, else an empty list."""
     if capture.is_dir():  # read as a capture it yields nothing: an empty report with exit 0
-        return [f"{capture} is a directory, not a capture file; pass --source <file>"]
+        return [f"{printable_line(str(capture))} is a directory, not a capture file; pass --source <file>"]
     if not capture.exists() and not rotated_captures(capture):
         return [
-            f"no capture file at {capture}",
+            f"no capture file at {printable_line(str(capture))}",
             (
                 "The usage-observer plugin writes logs/agent-telemetry.mod.jsonl in the project root during a session. "
                 "Run from the project root, or pass --source <file> (or set CLAUDE_OBSERVER_CAPTURE)."
@@ -1255,7 +1469,11 @@ def _capture_problem(capture: Path) -> list[str]:
 
 
 def _report_totals(capture: Path, project_filter: ProjectFilter | None) -> int:
-    totals = aggregate(capture, project_filter)
+    import agent_iteration_report as iteration_report
+    import agent_tool_report as tool_report
+
+    skipped = tool_report.Skipped()
+    totals = aggregate(capture, project_filter, skipped)
     from_requests = False
     if not totals:
         # No token metric (the plugin capture): sum the model requests instead.
@@ -1264,13 +1482,17 @@ def _report_totals(capture: Path, project_filter: ProjectFilter | None) -> int:
 
         if project_filter is not None:
             project_filter.reset_counts()
-        totals = token_report.aggregate_requests(capture, project_filter)
+        skipped.lines = 0  # the second read counts the same lines again
+        totals = token_report.aggregate_requests(capture, project_filter, skipped)
         from_requests = bool(totals)
     if project_filter is not None:
         print(project_filter.summary())
     print(format_report(totals))
     if from_requests:
         print(REQUESTS_NOTE)
+    notes = iteration_report.unreadable_notes(skipped.lines)
+    if notes:
+        print("\n".join(["", "Notes", *notes]))
     return 0
 
 
@@ -1291,7 +1513,8 @@ def _report_view(
         (args.fixed_context, lambda: _report_fixed_context(args, capture, project_filter)),
         # --skills takes precedence over --tools / --failures
         (args.skills, lambda: _report_skills(args, capture, project_filter, project_dir)),
-        (args.plugins, lambda: _report_plugins(capture, project_filter, project_dir)),
+        (args.plugins, lambda: _report_plugins(args, capture, project_filter, project_dir)),
+        (args.unused, lambda: _report_unused(args, capture, project_filter, project_dir)),
         (args.friction, lambda: _report_friction(args, capture, project_filter, project_dir)),
         (
             args.tools or args.failures or args.by_session,
@@ -1338,6 +1561,17 @@ def _days_int(text: str) -> int:
     value = positive_int(text)
     if value > MAX_DIGEST_DAYS:
         raise argparse.ArgumentTypeError(f"must be at most {MAX_DIGEST_DAYS} days, got {text!r}")
+    return value
+
+
+def _scan_seconds(text: str) -> float:
+    """An argparse `type=` for a time budget: a finite number of seconds, 0 or more."""
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or value < 0:
+        raise argparse.ArgumentTypeError(f"must be a number of seconds, 0 or more, got {text!r}")
     return value
 
 
@@ -1446,6 +1680,12 @@ def main(argv: list[str] | None = None) -> int:
         "plugin, hook registrations and per-plugin hook overhead from local transcripts (overrides --tools)",
     )
     report.add_argument(
+        "--unused",
+        action="store_true",
+        help="each skill and plugin listed in context with its activations in the --since/--until window and its "
+        "fixed-context cost per session (an estimate), never-activated first; numbers only, with --json for a document",
+    )
+    report.add_argument(
         "--friction",
         action="store_true",
         help="failing hook executions per hook and recurring tool error signatures (tool name and error kind, "
@@ -1454,7 +1694,12 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument(
         "--json",
         action="store_true",
-        help="with --friction or --prompts: print machine-readable output (--prompts: one JSON document with full session and prompt ids)",
+        help="with --friction, --prompts, --iterations, --subagents, --plugins, --unused, --skills or --sessions: print machine-readable output (--prompts: one JSON "
+        "document with full session and prompt ids; --iterations: one JSON document with the side requests split by "
+        "kind, session and model; --subagents: one JSON document with a row per subagent type, its failed tool "
+        "calls split by cause; --plugins: one JSON document with a list per block; --skills: one JSON document with the "
+        "activations, load overhead and sessions; --sessions: one JSON document with a row per session, which must be the "
+        "only view given)",
     )
     report.add_argument(
         "--sessions",
@@ -1472,8 +1717,10 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument(
         "--tickets",
         action="store_true",
-        help="one row per kanban ticket: cost, requests, iterations, models and effort, wall time and "
-        "outcome status, attributing sdk executor sessions from their local transcripts (overrides the other views)",
+        help="one row per kanban ticket: cost, requests, iterations, models and effort, wall time, review rounds "
+        "(review-phase sessions plus runs) with the findings of each from its `Verdict: MAJORS <n>, MINORS <m>` line "
+        "(? when absent) and outcome status, attributing sdk executor sessions from their local transcripts "
+        "(overrides the other views)",
     )
     report.add_argument(
         "--digest",
@@ -1490,18 +1737,25 @@ def main(argv: list[str] | None = None) -> int:
     )
     report.add_argument(
         "--since",
-        help="with --tickets, --digest, --iterations, --subagents or --prompts: only requests stamped at or after this ISO-8601 date/timestamp "
-        "(a naive value is local time; same parsing as agent_usage_report --since)",
+        help="with --tickets, --digest, --sessions, --models, --iterations, --subagents or --prompts: only requests stamped at or after this ISO-8601 date/timestamp "
+        "(a naive value is UTC; same parsing as agent_usage_report --since)",
     )
     report.add_argument(
         "--until",
-        help="with --tickets, --digest, --iterations, --subagents or --prompts: only requests stamped at or before this ISO-8601 date/timestamp "
+        help="with --tickets, --digest, --sessions, --models, --iterations, --subagents or --prompts: only requests stamped at or before this ISO-8601 date/timestamp "
         "(inclusive; a date alone means 00:00, so it leaves out the rest of that day)",
     )
     report.add_argument(
         "--board",
         help="kanban directory whose tasks/*.md front matter gives each ticket's status for --tickets "
         "(without it the status is '?')",
+    )
+    report.add_argument(
+        "--scan-seconds",
+        type=_scan_seconds,
+        help="with --tickets: stop reading transcripts after this many seconds (newest sessions first) and print "
+        "the rows so far with a note of how far the scan got; the sessions not read fall in the "
+        "'(unattributed: not scanned)' row (default: no limit)",
     )
     report.add_argument(
         "--limit",

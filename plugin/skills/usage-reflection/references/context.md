@@ -16,3 +16,10 @@ Run through the runner only. Both list the newest `--limit` sessions (default 5)
 - A compaction's `cost` is known only when the following request was a costed one; "cost is not known for requests seen only as native steps" says it is missing, not zero. "without a later main-loop request" means there was nothing to measure yet.
 - `fixed%` is a rough ratio of a character estimate to the first request's input tokens; it can exceed 100% and is a hint of where fixed context sits, not an exact share. A resumed session is measured from its first request after the first prompt-compose record; a session with no main-loop request yet is "startup-only" and not listed (a note counts it). Deferred tools are left out: they are not sent until loaded. A session without a system prompt record counts as 0 for it (a note says so).
 - The current session is in every table and still growing: its peak and compaction count may rise.
+
+## Units and scope
+
+- Unit: `fixed-context` sizes are characters, about four per token; `~tok` is tokens. Say which one you quote.
+- Scope: a sum over the sessions shown is not per session. A total of an attachment kind such as `skill_listing` over the sessions shown (for example 128K characters over 5 sessions) is about 26K per session: divide the `first request` column (before the first request; `chars` also counts later listings) by that row's `sessions` value before calling it per session.
+- Scope: `peak` and `compact` are over the sessions shown only; a maximum over those rows is not the project's maximum.
+- Quote: copy a figure exactly as printed, with its unit and the sessions it covers; a range is reported as the range, never as its top figure.

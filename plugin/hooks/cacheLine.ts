@@ -56,23 +56,41 @@ type RenderOptions = {
   budget?: number
   // Characters the engine puts in front of the line; taken off the budget.
   prefixWidth?: number
+  // The spend-budget alert (spendAlert.ts `budgetSegment`): after main and its reasons, before the subagents, never
+  // dropped for width. Alone when no cache is known.
+  budgetSegment?: string
 }
 
-// The line for the views at one repaint. Order: main, the reasons, up to 3 subagents, `+N more`. Too long:
-// subagents go from the last into `+N more`, then the `cache ` prefix.
+// The line for the views at one repaint. Order: main, main's own reasons, up to 3 subagents, `+N more`. A reason
+// sits on the segment it comes from: main's right after main; a subagent's reason in brackets after that
+// subagent's segment, once per reason and not at all when main already carries it; the reason of a subagent folded
+// into `+N more` after `+N more`. So a subagent's reason never reads as main's. Too long: subagents go from the
+// last into `+N more`, then the `cache ` prefix; no reason is ever dropped.
 export function renderLine(views: readonly CacheView[], options: RenderOptions = {}): string {
   const budget = (options.budget ?? DEFAULT_BUDGET) - (options.prefixWidth ?? HARNESS_PREFIX_WIDTH)
   const main = views.find(v => v.isMain)
   const subs = orderSubagents(views)
-  if (main === undefined && subs.length === 0) return NOTHING_TEXT
+  const alert = options.budgetSegment
+  if (main === undefined && subs.length === 0) return alert ?? NOTHING_TEXT
   const capped = subs.slice(0, MAX_SUBAGENTS)
-  const reasons = new Set<Reason>()
-  for (const v of main === undefined ? capped : [main, ...capped]) if (v.reason !== undefined) reasons.add(v.reason)
-  const head = [...(main === undefined ? [] : [mainSegment(main)]), ...REASON_ORDER.filter(r => reasons.has(r)).map(r => REASON_TEXT[r])]
+  const mainReasons = new Set<Reason>(main?.reason === undefined ? [] : [main.reason])
+  const head = [...(main === undefined ? [] : [mainSegment(main)]), ...REASON_ORDER.filter(r => mainReasons.has(r)).map(r => REASON_TEXT[r])]
   const build = (shown: number, hasPrefix: boolean): string => {
-    const parts = [...head, ...capped.slice(0, shown).map(subSegment)]
-    if (subs.length > shown) parts.push(`+${subs.length - shown} more`)
-    return (hasPrefix ? PREFIX : '') + parts.join(SEPARATOR)
+    const written = new Set<Reason>(mainReasons)
+    const parts = [...head, ...(alert === undefined ? [] : [alert])]
+    for (const v of capped.slice(0, shown)) {
+      const isNew = v.reason !== undefined && !written.has(v.reason)
+      if (v.reason !== undefined) written.add(v.reason)
+      parts.push(subSegment(v) + (isNew ? ` (${REASON_TEXT[v.reason as Reason]})` : ''))
+    }
+    if (subs.length > shown) {
+      const folded = new Set<Reason>()
+      for (const v of subs.slice(shown)) if (v.reason !== undefined && !written.has(v.reason)) folded.add(v.reason)
+      const why = REASON_ORDER.filter(r => folded.has(r)).map(r => REASON_TEXT[r])
+      parts.push(`+${subs.length - shown} more` + (why.length > 0 ? ` (${why.join('; ')})` : ''))
+    }
+    // The `cache ` prefix names the cache segments; a budget segment that comes first is not one of them.
+    return (hasPrefix && !(head.length === 0 && alert !== undefined) ? PREFIX : '') + parts.join(SEPARATOR)
   }
   for (let shown = capped.length; shown >= 0; shown--) {
     const text = build(shown, true)

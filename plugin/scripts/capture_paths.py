@@ -19,6 +19,8 @@ from pathlib import Path
 # plugin/hooks/alertEvents.ts; a test keeps them equal. Tested as needed: `GIT_OBJECT_DIRECTORY` (a missing one
 # makes git fail, so the home falls back to the cwd). `GIT_NAMESPACE` and `GIT_ALTERNATE_OBJECT_DIRECTORIES` changed
 # no answer in any experiment (git 2.56); they are cleared as harmless pass-throughs, with no test of their own.
+# GIT_ALTERNATE_OBJECT_DIRECTORIES and GIT_NAMESPACE cannot change what these callers ask (measured: no object is
+# read, and the namespace only prefixes refs); they stay, in step with GIT_REPO_ENV in hooks/alertEvents.ts.
 _GIT_ENV_ORDER = (
     "GIT_DIR",
     "GIT_COMMON_DIR",

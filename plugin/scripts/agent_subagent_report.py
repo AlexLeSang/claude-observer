@@ -13,20 +13,28 @@ message text or identity attribute.
 The runs, iterations and tool calls are the ones of `--iterations`
 (agent_iteration_report.py); this view regroups them by subagent, with the
 model split taken per request rather than per run.
+
+A failed tool call is also split by cause, from fields the capture already has and
+never from tool output or error text: `exit` (a shell tool failed, usually a nonzero
+exit status, which is often expected: a search with no match, a test run that fails
+on purpose), `denied` (refused by permissions), `timeout`, `error` (any other tool
+failure) and `unknown` (a failure whose capture record names no cause).
 """
 
 from __future__ import annotations
 
 import dataclasses
+import re
 import statistics
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_iteration_report as ir
 import agent_tool_report as tr
+from agent_context_fill import text_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -35,6 +43,43 @@ DEFAULT_SESSION_LIMIT = 20
 DEFAULT_TOOL_LIMIT = 5
 NO_SOURCE = "-"
 MAIN_SOURCE = "-"
+
+EXIT = "exit"
+DENIED = "denied"
+TIMEOUT = "timeout"
+ERROR = "error"
+UNKNOWN = "unknown"
+CAUSES = (EXIT, DENIED, TIMEOUT, ERROR, UNKNOWN)
+SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
+NO_CAUSE = "?"  # what the loader leaves for an `error_type` it could not read
+_NOT_ALNUM = re.compile(r"[^a-z]+")
+
+
+def cause_of(call: ir.Call) -> str:
+    """Why a failed tool call failed, from its tool name and `error_type` alone (the native `error` and
+    `denied` flags arrive as `error` and `denied`): never from output or error text. Order matters:
+    a refusal and a timeout are told apart before a shell tool's failure is read as a nonzero exit."""
+    given = (call.error_type or "").strip()
+    kind = _NOT_ALNUM.sub("", given.lower())
+    if "denied" in kind or "permission" in kind:
+        return DENIED
+    if "timeout" in kind or "timedout" in kind:
+        return TIMEOUT
+    if not given.replace(
+        NO_CAUSE, ""
+    ).strip():  # empty or only loader `?`s (and spaces between them); a cause with no letters (`404`) is still a cause
+        return UNKNOWN
+    if call.tool in SHELL_TOOLS and (kind == "error" or "shellerror" in kind or "exit" in kind):
+        return EXIT
+    return ERROR
+
+
+def failure_causes(runs: list[ir.Run]) -> dict[str, dict[str, int]]:
+    """Failed tool calls per subagent type per cause; every subagent of `runs` has a row, every cause a key."""
+    out: dict[str, Counter[str]] = defaultdict(Counter)
+    for run in runs:
+        out[run.agent_type].update(cause_of(call) for call in run.calls if not call.success)
+    return {agent: {cause: counts[cause] for cause in CAUSES} for agent, counts in out.items()}
 
 
 @dataclasses.dataclass
@@ -59,6 +104,11 @@ class Totals:
         self.failures += run.failures
         self.flagged += run.flagged
         self.counts.append(run.iterations)
+
+
+# The main loop's flagged cell: a main-loop run is a whole prompt, its median is tiny next to a long working
+# session, so the count says nothing there.
+NO_FLAG = "-"
 
 
 def _int(value: float) -> str:
@@ -101,7 +151,7 @@ def _subagent_block(runs: list[ir.Run], sources: dict[str, str]) -> list[str]:
                 _int(t.tokens),
                 _cost(t.cost, t.costed),
                 _per_iteration(t.cost, t.costed),
-                f"{t.flagged:,}",
+                NO_FLAG if subagent == ir.MAIN else f"{t.flagged:,}",
             ]
         )
     header = [
@@ -120,13 +170,15 @@ def _subagent_block(runs: list[ir.Run], sources: dict[str, str]) -> list[str]:
     return [
         (
             f"By subagent type (flagged: >= {ir.FLAG_MIN_ITERATIONS} iterations and >= {ir.FLAG_MEDIAN_FACTOR}x "
-            "the median of its subagent type)"
+            f"the median of its subagent type; {NO_FLAG} for main, whose runs are whole prompts of very different "
+            "length)"
         ),
         *ir.format_table(header, rows, left=2),
     ]
 
 
-def _model_block(runs: list[ir.Run]) -> list[str]:
+def _model_uses(runs: list[ir.Run]) -> tuple[dict[tuple[str, str], ir.ModelUse], list[tuple[str, str]]]:
+    """(subagent, model) -> use, per request, and the keys most iterations first."""
     uses: dict[tuple[str, str], ir.ModelUse] = defaultdict(ir.ModelUse)
     for run in runs:
         for model, use in run.model_use.items():
@@ -135,7 +187,11 @@ def _model_block(runs: list[ir.Run]) -> list[str]:
             total.tokens += use.tokens
             total.cost += use.cost
             total.costed += use.costed
-    keys = sorted(uses, key=lambda k: (-uses[k].iterations, k))
+    return uses, sorted(uses, key=lambda k: (-uses[k].iterations, k))
+
+
+def _model_block(runs: list[ir.Run]) -> list[str]:
+    uses, keys = _model_uses(runs)
     rows = [
         [
             subagent,
@@ -153,13 +209,19 @@ def _model_block(runs: list[ir.Run]) -> list[str]:
     ]
 
 
-def _tool_block(runs: list[ir.Run], limit: int) -> list[str]:
+def _tool_counts(runs: list[ir.Run]) -> tuple[dict[str, Counter[str]], dict[str, Counter[str]]]:
+    """Calls and failed calls per subagent per tool."""
     calls: dict[str, Counter[str]] = defaultdict(Counter)
     failures: dict[str, Counter[str]] = defaultdict(Counter)
     for run in runs:
         for call in run.calls:
             calls[run.agent_type][call.tool] += 1
             failures[run.agent_type][call.tool] += not call.success
+    return calls, failures
+
+
+def _tool_block(runs: list[ir.Run], limit: int) -> list[str]:
+    calls, failures = _tool_counts(runs)
     if not calls:
         return ["Tool usage per subagent: none"]
     rows = []
@@ -177,18 +239,43 @@ def _tool_block(runs: list[ir.Run], limit: int) -> list[str]:
     return lines
 
 
-def _session_block(runs: list[ir.Run], limit: int) -> list[str]:
+def _cause_block(runs: list[ir.Run]) -> list[str]:
+    causes = failure_causes(runs)
+    totals = _totals_by(runs, lambda r: r.agent_type)
+    rows = [
+        [subagent, f"{totals[subagent].failures:,}", *(f"{causes[subagent][c]:,}" for c in CAUSES)]
+        for subagent in _order(totals)
+        if totals[subagent].failures
+    ]
+    title = (
+        "Failed tool calls per subagent by cause (exit = a shell tool failed, usually a nonzero exit status, often on "
+        "purpose; denied = refused by permissions; timeout; error = any other tool failure; unknown = the capture "
+        "names no cause)"
+    )
+    if not rows:
+        return ["Failed tool calls per subagent by cause: none"]
+    return [title, *ir.format_table(["subagent", "failed", *CAUSES], rows, left=1)]
+
+
+def _session_totals(
+    runs: list[ir.Run], limit: int
+) -> tuple[list[str], int, dict[tuple[str, str], Totals], list[tuple[str, str]]]:
+    """The newest `limit` session labels, how many sessions there are, and the totals per (session, subagent)."""
     shown, total = ir.session_lines(runs, limit)
     keep = set(shown)
     totals: dict[tuple[str, str], Totals] = defaultdict(Totals)
     for run in runs:
-        label = tr.session_label(run.session)
-        if label in keep:
-            totals[(label, run.agent_type)].add(run)
+        if run.session in keep:  # the whole id: sessions that share a label prefix stay apart
+            totals[(run.session, run.agent_type)].add(run)
     keys = sorted(totals, key=lambda k: (shown.index(k[0]), -totals[k].iterations, k[1]))
+    return shown, total, totals, keys
+
+
+def _session_block(runs: list[ir.Run], limit: int) -> list[str]:
+    shown, total, totals, keys = _session_totals(runs, limit)
     rows = [
         [
-            label,
+            tr.session_label(session),
             subagent,
             f"{t.runs:,}",
             f"{t.iterations:,}",
@@ -196,7 +283,7 @@ def _session_block(runs: list[ir.Run], limit: int) -> list[str]:
             _int(t.tokens),
             _cost(t.cost, t.costed),
         ]
-        for (label, subagent), t in ((k, totals[k]) for k in keys)
+        for (session, subagent), t in ((k, totals[k]) for k in keys)
     ]
     older = f"; {total - len(shown):,} older not shown, raise --limit" if total > len(shown) else ""
     return [
@@ -207,10 +294,14 @@ def _session_block(runs: list[ir.Run], limit: int) -> list[str]:
 
 def format_report(report: ir.IterationReport, limit: int | None = None) -> str:
     if not report.has_requests:
-        return "No model requests found."
+        return ir.with_unreadable(
+            "No model requests found.", report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts
+        )
     runs = report.runs
     if not runs:
-        return "No loop iterations found."
+        return ir.with_unreadable(
+            "No loop iterations found.", report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts
+        )
     total = Totals()
     for run in runs:
         total.add(run)
@@ -229,6 +320,7 @@ def format_report(report: ir.IterationReport, limit: int | None = None) -> str:
         _subagent_block(runs, report.subagent_sources),
         _model_block(runs),
         _tool_block(runs, limit or DEFAULT_TOOL_LIMIT),
+        _cause_block(runs),
         _session_block(runs, limit or DEFAULT_SESSION_LIMIT),
     ]
     notes = []
@@ -241,6 +333,117 @@ def format_report(report: ir.IterationReport, limit: int | None = None) -> str:
         )
     if report.unattributed_calls:
         notes.append(f"  {report.unattributed_calls:,} tool calls not attributed to a subagent")
+    notes += ir.unreadable_notes(report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts)
     if notes:
         blocks.append(["Notes", *notes])
     return "\n\n".join("\n".join(block) for block in blocks)
+
+
+def _usd(cost: float, costed: int) -> float | None:
+    return round(cost, 6) if costed else None
+
+
+def _usd_per_iteration(cost: float, costed: int) -> float | None:
+    return round(cost / costed, 6) if costed else None
+
+
+def _label(value: str) -> str:
+    """A session id of the document (also applied to the model and tool names the loader already cut): cleaned, never cut."""
+    return text_of(value, cut=False)
+
+
+def report_json(report: ir.IterationReport, limit: int | None = None) -> dict[str, Any]:
+    """The subagent view as one JSON-ready document: what the wide text carries, with named fields. A row per
+    subagent type (runs, iterations, median iterations, tool calls, failed calls split by cause, tokens, cost, cost per
+    iteration, flagged runs, its models and every tool it called), the newest `limit` sessions (default
+    `DEFAULT_SESSION_LIMIT`) with a not-shown count, and the counts of the text's Notes. Subagent names are the cleaned
+    labels the text view prints; model and tool names are cleaned and cut at 64 characters with an ellipsis, as in the
+    text view (the loader does it, so two long names that share their first 63 characters merge); session ids are
+    cleaned and not cut; no cap applies to the number of tools. Null
+    where the text prints `-`."""
+    runs = report.runs
+    totals = _totals_by(runs, lambda r: r.agent_type)
+    causes = failure_causes(runs)
+    uses, use_keys = _model_uses(runs)
+    calls, failures = _tool_counts(runs)
+    rows = []
+    for subagent in _order(totals):
+        t = totals[subagent]
+        rows.append(
+            {
+                "subagent": text_of(subagent),
+                "source": MAIN_SOURCE if subagent == ir.MAIN else report.subagent_sources.get(subagent, NO_SOURCE),
+                "runs": t.runs,
+                "iterations": t.iterations,
+                "median_iterations": statistics.median(t.counts),
+                "tool_calls": t.tool_calls,
+                "failed": t.failures,
+                "failed_by_cause": causes[subagent],
+                "tokens": round(t.tokens),
+                "cost": _usd(t.cost, t.costed),
+                "cost_per_iteration": _usd_per_iteration(t.cost, t.costed),
+                "flagged": None if subagent == ir.MAIN else t.flagged,
+                "models": [
+                    {
+                        "model": _label(model),
+                        "iterations": uses[(agent, model)].iterations,
+                        "tokens": round(uses[(agent, model)].tokens),
+                        "cost": _usd(uses[(agent, model)].cost, uses[(agent, model)].costed),
+                        "cost_per_iteration": _usd_per_iteration(
+                            uses[(agent, model)].cost, uses[(agent, model)].costed
+                        ),
+                    }
+                    for agent, model in use_keys
+                    if agent == subagent
+                ],
+                "tools": [
+                    {"tool": _label(tool), "calls": n, "failed": failures[subagent][tool]}
+                    for tool, n in sorted(calls[subagent].items(), key=lambda item: (-item[1], item[0]))
+                ],
+            }
+        )
+    shown, session_total, session_totals, session_keys = _session_totals(runs, limit or DEFAULT_SESSION_LIMIT)
+    overall = Totals()
+    for run in runs:
+        overall.add(run)
+    if not report.has_requests:
+        message: str | None = "No model requests found."
+    elif not runs:
+        message = "No loop iterations found."
+    else:
+        message = None
+    return {
+        "view": "subagents",
+        "message": message,
+        "totals": {
+            "subagents": len(totals),
+            "runs": overall.runs,
+            "iterations": overall.iterations,
+            "tool_calls": overall.tool_calls,
+            "tokens": round(overall.tokens),
+            "cost": _usd(overall.cost, overall.costed),
+        },
+        "subagents": rows,
+        "sessions": {
+            "total": session_total,
+            "not_shown": session_total - len(shown),
+            "rows": [
+                {
+                    "session": _label(session),
+                    "subagent": text_of(subagent),
+                    "runs": session_totals[(session, subagent)].runs,
+                    "iterations": session_totals[(session, subagent)].iterations,
+                    "tool_calls": session_totals[(session, subagent)].tool_calls,
+                    "tokens": round(session_totals[(session, subagent)].tokens),
+                    "cost": _usd(session_totals[(session, subagent)].cost, session_totals[(session, subagent)].costed),
+                }
+                for session, subagent in session_keys
+            ],
+        },
+        "uncosted_iterations": report.uncosted,
+        "unmatched_requests": report.unmatched_requests,
+        "unattributed_calls": report.unattributed_calls,
+        "unreadable_lines": report.unreadable,
+        "unreadable_transcript_lines": report.unreadable_transcripts,
+        "symlinked_transcripts": report.symlinked_transcripts,
+    }

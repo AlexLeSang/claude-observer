@@ -43,6 +43,7 @@ import agent_telemetry as at
 import mod_capture_append as mca
 import scrub_capture as sc
 from capture_paths import project_home
+from regular_file import open_regular_fd
 from safe_name import name_is_clean
 
 if TYPE_CHECKING:
@@ -465,22 +466,19 @@ def _family_name(shown: str) -> str:
 
 def _open(result: FileResult) -> IO[bytes] | None:
     """Open `result.path` and take its size at open; on failure record the error and return None."""
+    try:  # non-blocking, type judged on the descriptor: a FIFO swapped in after the listing is refused, not waited on
+        fd = open_regular_fd(result.path)
+    except OSError as error:
+        result.error = "not a regular file" if error.errno == errno.EINVAL else _error_name(error)
+        return None
     try:
-        handle: IO[bytes] = result.path.open(
-            "rb", buffering=0
+        info = os.fstat(fd)
+        handle: IO[bytes] = os.fdopen(
+            fd, "rb", buffering=0
         )  # unbuffered: the buffer would hold 128 KB beside the line cap
     except OSError as error:
+        os.close(fd)
         result.error = _error_name(error)
-        return None
-    try:
-        info = os.fstat(handle.fileno())
-    except OSError as error:
-        handle.close()
-        result.error = _error_name(error)
-        return None
-    if not stat.S_ISREG(info.st_mode):
-        handle.close()
-        result.error = "not a regular file"
         return None
     result.size = info.st_size
     return handle

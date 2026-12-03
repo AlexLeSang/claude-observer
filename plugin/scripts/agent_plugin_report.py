@@ -43,7 +43,10 @@ from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
+import regular_file as rf
 import transcript_iterator as ti
+from agent_iteration_report import with_unreadable
+from agent_usage_report import first_key, instant_key
 from safe_name import printable_line
 
 if TYPE_CHECKING:
@@ -66,6 +69,7 @@ AMBIGUOUS = "(ambiguous)"
 HOOK_SUCCESS = "hook_success"
 MIN_GROUP = 3
 NAME_WIDTH = 34
+VERSION_WIDTH = 24  # a version's cell: longer than any real one, so a hostile one cannot take the row
 CHARS_PER_TOKEN = 4
 
 PLUGIN_SET = "plugin_set"
@@ -193,6 +197,7 @@ class PluginEvents:
     # session -> [tokens, cost_usd] from api_request events
     usage: dict[str, list[float]] = dataclasses.field(default_factory=lambda: defaultdict(lambda: [0.0, 0.0]))
     native_lines: int = 0
+    unreadable: int = 0  # capture lines that were not JSON objects
     # native records of the usage-observer plugin: session -> enabled plugin ids
     enabled: dict[str, set[str]] = dataclasses.field(default_factory=lambda: defaultdict(set))
     modules: list[ModuleRegistration] = dataclasses.field(default_factory=list)
@@ -209,7 +214,8 @@ def _str(value: object) -> str | None:
 def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> PluginEvents:
     """Every event of interest that passes `project_filter`."""
     events = PluginEvents()
-    for record in tr.capture_records(capture):
+    skipped = tr.Skipped()
+    for record in tr.capture_records(capture, skipped):
         if "payload" not in record:
             if record.get("source") == "mod":
                 events.native_lines += 1
@@ -234,6 +240,7 @@ def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> P
             if session is not None:
                 events.sessions.add(session)
             _take(events, name, attrs, session)
+    events.unreadable = skipped.lines
     return _set_apart_idle(events)
 
 
@@ -384,10 +391,30 @@ def claude_config_dir() -> Path:
     return Path(override) if override else Path.home() / ".claude"
 
 
-def _read_json(path: Path) -> Any:
+SETTINGS_MAX_BYTES = 1 << 20  # a real settings file is a few KB
+SETTINGS_UNTRUSTED_MODE = 0o022  # group or others can write it
+
+
+def _read_json(path: Path, *, own_file: bool = False) -> Any:
+    """The parsed JSON of `path`, None when it cannot be read. `own_file` is for a project settings file, which
+    another user can plant (a clone, a shared `/tmp` ancestor): it is read only when owned by the current user,
+    not group- or world-writable (`umask 002` makes 0o664: `chmod g-w` it), and at most SETTINGS_MAX_BYTES."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):  # nested past the recursion limit
+        # Config files are often links made by a dotfile manager, so the link is followed first; a FIFO or device
+        # at the end of it is refused by open_regular instead of blocking the report.
+        fd = rf.open_regular(path.resolve())
+        if fd is None:
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            if own_file:
+                info = os.fstat(handle.fileno())  # the open descriptor: a link's target counts, no stat/open race
+                if info.st_uid != os.geteuid() or info.st_mode & SETTINGS_UNTRUSTED_MODE:
+                    return None
+            data = handle.read(SETTINGS_MAX_BYTES + 1) if own_file else handle.read()
+            if own_file and len(data) > SETTINGS_MAX_BYTES:
+                return None
+            return json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError, RuntimeError):  # nested too deep; a symlink loop (3.10-3.12)
         return None
 
 
@@ -436,15 +463,18 @@ def load_local(claude_dir: Path, project_root: Path | None) -> LocalPlugins:
                     )
                 )
     enabled: dict[str, bool] = {}
-    for settings in (
-        claude_dir / "settings.json",
+    for settings, own_file in (
+        (claude_dir / "settings.json", False),  # the user's own file
         *(
-            (project_root / ".claude" / "settings.json", project_root / ".claude" / "settings.local.json")
+            (
+                (project_root / ".claude" / "settings.json", True),
+                (project_root / ".claude" / "settings.local.json", True),
+            )
             if project_root is not None
             else ()
         ),
     ):
-        data = _read_json(settings)
+        data = _read_json(settings, own_file=own_file)
         plugins = data.get("enabledPlugins") if isinstance(data, dict) else None
         if isinstance(plugins, dict):
             enabled.update({_plugin_name(str(key)): value is True for key, value in plugins.items()})
@@ -541,8 +571,8 @@ class PluginSummary:
 
 def _seen(stats: PluginStats | VersionStats, timestamp: str | None) -> None:
     if timestamp:
-        stats.first = timestamp if stats.first is None else min(stats.first, timestamp)
-        stats.last = timestamp if stats.last is None else max(stats.last, timestamp)
+        stats.first = timestamp if stats.first is None else min(stats.first, timestamp, key=first_key)
+        stats.last = timestamp if stats.last is None else max(stats.last, timestamp, key=instant_key)
 
 
 def summarize(events: PluginEvents, names: Names) -> PluginSummary:
@@ -602,6 +632,8 @@ class HookOverhead:
     rows: dict[str, list[float]] = dataclasses.field(default_factory=lambda: defaultdict(lambda: [0.0, 0.0, 0.0]))
     transcripts: int = 0
     unreadable: int = 0
+    unreadable_transcripts: int = 0  # transcript lines naming a hook_success that were not JSON objects
+    symlinked: int = 0  # transcripts left out because they are symbolic links
 
 
 def declared_commands(local: LocalPlugins) -> tuple[dict[tuple[str, str], set[str]], int]:
@@ -659,8 +691,11 @@ def declarers(declared: Mapping[str, list[tuple[str, str]]], event: str, tool: s
     return sorted({name for matcher, name in declared.get(event, []) if _matches(matcher, tool)})
 
 
-def _hook_successes(path: Path, root: Path | None = None) -> Iterator[dict[str, Any]]:
-    """The `hook_success` attachments of one transcript. Opened like every transcript read (`ti.open_regular`): a
+def _hook_successes(
+    path: Path, root: Path | None = None, skipped: tr.Skipped | None = None
+) -> Iterator[dict[str, Any]]:
+    """The `hook_success` attachments of one transcript; a line that names one and is not a JSON object is counted in
+    `skipped.lines`. Opened like every transcript read (`ti.open_regular`): a
     FIFO named `*.jsonl` would block `Path.open` forever, and a link is not followed."""
     fd = ti.open_regular(path, root)  # never blocks on a FIFO; refuses a symlink, a link below `root`
     if fd is None:
@@ -673,8 +708,12 @@ def _hook_successes(path: Path, root: Path | None = None) -> Iterator[dict[str, 
                 try:
                     record = json.loads(line)
                 except (ValueError, RecursionError):  # ValueError: an integer past the digit limit
+                    record = None
+                if not isinstance(record, dict):
+                    if skipped is not None:
+                        skipped.lines += 1
                     continue
-                attachment = record.get("attachment") if isinstance(record, dict) else None
+                attachment = record.get("attachment")
                 if isinstance(attachment, dict) and attachment.get("type") == HOOK_SUCCESS:
                     yield attachment
     except OSError:
@@ -686,18 +725,22 @@ def hook_overhead(sessions: set[str], dirs: list[Path], local: LocalPlugins) -> 
     one plugin whose hooks.json declares its command for that hook event."""
     overhead = HookOverhead()
     declared, overhead.unreadable = declared_commands(local)
+    links = tr.Skipped()
+    lines = tr.Skipped()
     for directory in dirs:
-        for context in ti.discover_transcripts(directory):
+        for context in ti.discover_transcripts(directory, skipped=links):
             if context.session_id not in sessions:
                 continue
             overhead.transcripts += 1
-            for attachment in _hook_successes(context.transcript_path, context.root):
+            for attachment in _hook_successes(context.transcript_path, context.root, lines):
                 owners = declared.get((str(attachment.get("hookEvent")), str(attachment.get("command"))), set())
                 label = next(iter(owners)) if len(owners) == 1 else AMBIGUOUS if owners else NOT_A_PLUGIN
                 row = overhead.rows[label]
                 row[0] += 1
                 row[1] += tr.as_number(attachment.get("durationMs")) or 0.0
                 row[2] += len(str(attachment.get("stdout") or ""))
+    overhead.symlinked = links.links
+    overhead.unreadable_transcripts = lines.lines
     return overhead
 
 
@@ -710,7 +753,7 @@ def _cut(name: str, width: int = NAME_WIDTH) -> str:
 
 
 def _day(timestamp: str | None) -> str:
-    return timestamp[:10] if timestamp else "?"
+    return printable_line(timestamp[:10]) if timestamp else "?"
 
 
 def _plural(count: int, noun: str) -> str:
@@ -727,9 +770,9 @@ def _inventory_table(summary: PluginSummary) -> list[str]:
     rows = sorted(summary.plugins.items(), key=lambda item: (-len(item[1].sessions), item[0]))
     for name, stats in rows:
         share = f"{round(100 * len(stats.sessions) / total)}%" if total else "-"
-        versions = ",".join(stats.real_versions) or "-"
+        versions = ",".join(_cut(version, VERSION_WIDTH) for version in stats.real_versions) or "-"
         lines.append(
-            f"{_cut(name):<{NAME_WIDTH}} {stats.marketplace:<26} {stats.scope:<15} {len(stats.sessions):>8,}"
+            f"{_cut(name):<{NAME_WIDTH}} {_cut(stats.marketplace, 26):<26} {_cut(stats.scope, 15):<15} {len(stats.sessions):>8,}"
             f" {share:>6} {_day(stats.first):<10} {_day(stats.last):<10} {versions}"
         )
     return lines
@@ -772,9 +815,9 @@ def _drift_table(summary: PluginSummary) -> list[str]:
         "-" * len(header),
     ]
     for name, stats in sorted(drifting.items()):
-        for version, info in sorted(stats.versions.items(), key=lambda item: (item[1].first or "", item[0])):
+        for version, info in sorted(stats.versions.items(), key=lambda item: (instant_key(item[1].first), item[0])):
             lines.append(
-                f"{_cut(name):<{NAME_WIDTH}} {version:<14} {len(info.sessions):>8,} {_day(info.first):<10}"
+                f"{_cut(name):<{NAME_WIDTH}} {_cut(version, VERSION_WIDTH):<14} {len(info.sessions):>8,} {_day(info.first):<10}"
                 f" {_day(info.last):<10}"
             )
     return lines
@@ -786,17 +829,17 @@ def _installs_table(events: PluginEvents, local: LocalPlugins) -> list[str]:
         header = f"{'plugin':<{NAME_WIDTH}} {'version':<14} {'installed':<16}"
         lines = [f"Installs (plugin_installed events; {note})", header, "-" * len(header)]
         lines.extend(
-            f"{_cut(install.name):<{NAME_WIDTH}} {install.version or '-':<14} {_when(install.timestamp):<16}"
-            for install in sorted(events.installs, key=lambda item: (item.timestamp or "", item.name))
+            f"{_cut(install.name):<{NAME_WIDTH}} {_cut(install.version or '-', VERSION_WIDTH):<14} {_when(install.timestamp):<16}"
+            for install in sorted(events.installs, key=lambda item: (instant_key(item.timestamp), item.name))
         )
         return lines
     if not local.registry_found:
         return ["Installs: no plugin_installed events and installed_plugins.json not found"]
     header = f"{'plugin':<{NAME_WIDTH}} {'version':<14} {'scope':<8} {'installed':<16} {'updated':<16}"
     lines = [f"Installs (installed_plugins.json; {note})", header, "-" * len(header)]
-    for plugin in sorted(local.installed, key=lambda item: (item.installed_at or "", item.name)):
+    for plugin in sorted(local.installed, key=lambda item: (instant_key(item.installed_at), item.name)):
         lines.append(
-            f"{_cut(plugin.name):<{NAME_WIDTH}} {plugin.version or '-':<14} {plugin.scope or '-':<8}"
+            f"{_cut(plugin.name):<{NAME_WIDTH}} {_cut(plugin.version or '-', VERSION_WIDTH):<14} {_cut(plugin.scope or '-', 15):<8}"
             f" {_when(plugin.installed_at):<16} {_when(plugin.updated_at):<16}"
         )
     return lines
@@ -837,7 +880,9 @@ def _registrations_table(summary: PluginSummary) -> list[str]:
     for name, (count, sessions, hooks) in sorted(
         summary.registrations.items(), key=lambda item: (-item[1][0], item[0])
     ):
-        lines.append(f"{_cut(name):<{NAME_WIDTH}} {count:>13,} {len(sessions):>8,} {','.join(sorted(hooks))}")
+        lines.append(
+            f"{_cut(name):<{NAME_WIDTH}} {count:>13,} {len(sessions):>8,} {','.join(_cut(hook) for hook in sorted(hooks))}"
+        )
     return lines
 
 
@@ -900,21 +945,28 @@ def _enabled_table(events: PluginEvents) -> list[str]:
     return lines
 
 
-def _modules_table(events: PluginEvents) -> list[str]:
-    if not events.modules:
-        return []
+def _module_rows(
+    events: PluginEvents,
+) -> list[tuple[tuple[str, str | None, str], tuple[set[str], tuple[str, ...]]]]:
+    """(plugin, version, provenance) -> (sessions, events) of the hooks modules that joined, most sessions first.
+    A version that is missing sorts as empty: a row with one and a row without used to compare None with str."""
     rows: dict[tuple[str, str | None, str], tuple[set[str], tuple[str, ...]]] = {}
     for module in events.modules:
         key = (module.plugin, module.version, module.provenance)
         sessions, listed = rows.get(key, (set(), ()))
         rows[key] = (sessions | ({module.session} if module.session else set()), listed or module.events)
+    return sorted(rows.items(), key=lambda item: (-len(item[1][0]), item[0][0], item[0][1] or "", item[0][2]))
+
+
+def _modules_table(events: PluginEvents) -> list[str]:
+    if not events.modules:
+        return []
     header = f"{'plugin':<{NAME_WIDTH}} {'version':<10} {'provenance':<28} {'sessions':>8} events"
     lines = ["Hooks modules joined (usage-observer plugin_register)", header, "-" * len(header)]
-    for (name, version, provenance), (sessions, listed) in sorted(
-        rows.items(), key=lambda item: (-len(item[1][0]), item[0])
-    ):
+    for (name, version, provenance), (sessions, listed) in _module_rows(events):
         lines.append(
-            f"{_cut(name):<{NAME_WIDTH}} {version or '-':<10} {_cut(provenance):<28} {len(sessions):>8,} {','.join(listed)}"
+            f"{_cut(name):<{NAME_WIDTH}} {_cut(version or '-', VERSION_WIDTH):<10} {_cut(provenance):<28} {len(sessions):>8,}"
+            f" {','.join(_cut(item) for item in listed)}"
         )
     lines.append("Only plugins with a hooks module are recorded, and only those loaded after usage-observer.")
     return lines
@@ -993,7 +1045,7 @@ def _native_hooks_table(rows: list[NativeRow], events: PluginEvents) -> list[str
         else:
             declared_by = _cut(SETTINGS_ONLY if row.settings else names or NO_DECLARER)
         lines.append(
-            f"{row.event:<20} {_cut(row.tool or '-')[:14]:<14} {stats.runs:>7,.0f} {stats.ms:>9,.0f}"
+            f"{_cut(row.event, 20):<20} {_cut(row.tool or '-')[:14]:<14} {stats.runs:>7,.0f} {stats.ms:>9,.0f}"
             f" {stats.ms / stats.runs if stats.runs else 0.0:>7.1f} {stats.max_ms:>7,.0f}  {declared_by}"
         )
     if len(rows) > 40:
@@ -1062,6 +1114,13 @@ def _footer(summary: PluginSummary, hooks_unreadable: int, from_mirror: bool) ->
     return lines
 
 
+def _no_loads_message(events: PluginEvents, has_native: bool) -> str:
+    """What the view says when no plugin_loaded event is left: the one line the text and the JSON view share."""
+    if has_native:
+        return "No plugin_loaded events: the OTLP capture (--source logs/agent-telemetry.jsonl) has them."
+    return IDLE_ONLY_MESSAGE if events.idle.loaded else NEEDS_OTLP if events.native_lines else EMPTY_MESSAGE
+
+
 def format_plugin_report(
     events: PluginEvents,
     local: LocalPlugins,
@@ -1079,9 +1138,10 @@ def format_plugin_report(
     idle = _idle_table(events.idle)
     if not events.loads:
         if any(native):
-            note = ["No plugin_loaded events: the OTLP capture (--source logs/agent-telemetry.jsonl) has them."]
-            return "\n\n".join("\n".join(block) for block in [*native, note, idle] if block)
-        head = IDLE_ONLY_MESSAGE if events.idle.loaded else NEEDS_OTLP if events.native_lines else EMPTY_MESSAGE
+            return "\n\n".join(
+                "\n".join(block) for block in [*native, [_no_loads_message(events, True)], idle] if block
+            )
+        head = _no_loads_message(events, False)
         return "\n\n".join([head, "\n".join(idle)]) if idle else head
     summary = summarize(events, recover_names(events, local))
     blocks = [
@@ -1100,16 +1160,258 @@ def format_plugin_report(
     return "\n\n".join("\n".join(block) for block in blocks if block)
 
 
+def _name(text: str) -> str:
+    """A name or a value of the document: printable, one line, never cut (the text view cuts to a column)."""
+    return printable_line(text)
+
+
+def _name_or_none(text: str | None) -> str | None:
+    return None if text is None else printable_line(text)
+
+
+def _share_pct(count: int, total: int) -> int | None:
+    return round(100 * count / total) if total else None
+
+
+def _installs_json(events: PluginEvents, local: LocalPlugins) -> dict[str, Any]:
+    if events.installs:
+        return {
+            "source": "plugin_installed",
+            "rows": [
+                {
+                    "plugin": _name(install.name),
+                    "version": _name_or_none(install.version),
+                    "scope": None,
+                    "installed": _name_or_none(install.timestamp),
+                    "updated": None,
+                }
+                for install in sorted(events.installs, key=lambda item: (instant_key(item.timestamp), item.name))
+            ],
+        }
+    if not local.registry_found:
+        return {"source": None, "rows": []}
+    return {
+        "source": "installed_plugins.json",
+        "rows": [
+            {
+                "plugin": _name(plugin.name),
+                "version": _name_or_none(plugin.version),
+                "scope": _name_or_none(plugin.scope),
+                "installed": _name_or_none(plugin.installed_at),
+                "updated": _name_or_none(plugin.updated_at),
+            }
+            for plugin in sorted(local.installed, key=lambda item: (instant_key(item.installed_at), item.name))
+        ],
+    }
+
+
+def _cost_json(summary: PluginSummary) -> list[dict[str, Any]]:
+    rows = []
+    for name, (with_group, without_group) in sorted(
+        summary.cost.items(), key=lambda item: (-item[1][0].sessions, item[0])
+    ):
+        a, b = with_group.mean(), without_group.mean()
+        if a is None or b is None:
+            a = b = None
+        rows.append(
+            {
+                "plugin": _name(name),
+                "sessions_with": with_group.sessions,
+                "sessions_without": without_group.sessions,
+                "tokens_with": round(a[0]) if a else None,
+                "tokens_without": round(b[0]) if b else None,
+                "usd_with": round(a[1], 6) if a else None,
+                "usd_without": round(b[1], 6) if b else None,
+            }
+        )
+    return rows
+
+
+def _overhead_json(events: PluginEvents, overhead: HookOverhead | None, reason: str | None) -> dict[str, Any] | None:
+    if not events.loads:  # the text view does not read transcripts without a plugin_loaded event either
+        return None
+    if overhead is None or not overhead.rows:
+        return {"reason": reason or "no hook_success attachments found", "rows": []}
+    rows = sorted(overhead.rows.items(), key=lambda item: (-item[1][2], item[0]))
+    return {
+        "reason": None,
+        "rows": [
+            {
+                "plugin": _name(label),
+                "runs": round(runs),
+                "ms": round(ms),
+                "chars": round(chars),
+                "tokens": round(chars / CHARS_PER_TOKEN),
+            }
+            for label, (runs, ms, chars) in rows
+        ],
+    }
+
+
+def _hook_runs_json(rows: list[NativeRow]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The hook_runs rows (all of them: no cap) and the time credited to each plugin."""
+    runs_rows = []
+    totals: dict[str, list[float]] = defaultdict(lambda: [0.0, 0.0])
+    for row in rows:
+        stats = row.stats
+        runs_rows.append(
+            {
+                "hook_event": _name(row.event),
+                "tool": _name_or_none(row.tool),
+                "runs": round(stats.runs),
+                "ms": round(stats.ms),
+                "mean_ms": round(stats.ms / stats.runs, 1) if stats.runs else 0.0,
+                "max_ms": round(stats.max_ms),
+                "declared_by": [_name(owner) for owner in sorted(row.owners)],
+                "settings_hook": row.settings,
+            }
+        )
+        for label, (runs, ms) in row.credit.items():
+            totals[label][0] += runs
+            totals[label][1] += ms
+    time_rows = [
+        {"plugin": _name(label), "runs": round(runs), "ms": round(ms)}
+        for label, (runs, ms) in sorted(totals.items(), key=lambda item: (-item[1][1], item[0]))
+    ]
+    return runs_rows, time_rows
+
+
+def to_json(
+    events: PluginEvents,
+    local: LocalPlugins,
+    overhead: HookOverhead | None = None,
+    overhead_reason: str | None = None,
+) -> dict[str, Any]:
+    """The plugins view as one JSON-ready document: one list per block of the text view, named fields, counts as
+    numbers, names cleaned and never cut, no row cap, and a null where the text view prints `-`. `message` is
+    the one line the text view prints when no plugin_loaded event is left (null otherwise); the blocks that
+    need none stay filled either way."""
+    summary = summarize(events, recover_names(events, local))
+    native_rows = _native_rows(events, local)
+    run_rows, time_rows = _hook_runs_json(native_rows)
+    message = None
+    if not events.loads:
+        message = _no_loads_message(events, bool(events.enabled or events.modules or events.native_runs))
+    total = len(summary.loaded_sessions)
+    plugins = sorted(summary.plugins.items(), key=lambda item: (-len(item[1].sessions), item[0]))
+    drifting = {
+        name: stats for name, stats in summary.plugins.items() if stats.real_versions and len(stats.versions) > 1
+    }
+    enabled_counts: dict[str, int] = defaultdict(int)
+    for ids in events.enabled.values():
+        for plugin_id in ids:
+            enabled_counts[plugin_id] += 1
+    idle = events.idle
+    return {
+        "view": "plugins",
+        "message": message,
+        "plugins": [
+            {
+                "plugin": _name(name),
+                "marketplace": _name(stats.marketplace),
+                "scope": _name(stats.scope),
+                "sessions": len(stats.sessions),
+                "share_pct": _share_pct(len(stats.sessions), total),
+                "first_seen": _name_or_none(stats.first),
+                "last_seen": _name_or_none(stats.last),
+                "versions": [_name(version) for version in stats.real_versions],
+            }
+            for name, stats in plugins
+        ],
+        "idle_sessions": (
+            {
+                "sessions": idle.sessions,
+                "plugin_loaded": idle.loaded,
+                "hook_runs": round(idle.runs),
+                "hook_ms": round(idle.ms),
+                "hook_tokens": round(idle.chars / CHARS_PER_TOKEN),
+                "chain_runs": round(idle.chain_runs),
+                "chain_ms": round(idle.chain_ms),
+            }
+            if idle.sessions
+            else None
+        ),
+        "version_drift": [
+            {
+                "plugin": _name(name),
+                "version": _name(version),
+                "sessions": len(info.sessions),
+                "first_seen": _name_or_none(info.first),
+                "last_seen": _name_or_none(info.last),
+            }
+            for name, stats in sorted(drifting.items())
+            for version, info in sorted(stats.versions.items(), key=lambda item: (instant_key(item[1].first), item[0]))
+        ],
+        "installs": _installs_json(events, local),
+        "cost": _cost_json(summary),
+        "hook_registrations": [
+            {
+                "plugin": _name(name),
+                "registrations": count,
+                "sessions": len(sessions),
+                "hook_events": [_name(hook) for hook in sorted(hooks)],
+            }
+            for name, (count, sessions, hooks) in sorted(
+                summary.registrations.items(), key=lambda item: (-item[1][0], item[0])
+            )
+        ],
+        "hook_activity": [
+            {
+                "hook_event": _name(event),
+                "runs": round(runs),
+                "ms": round(ms),
+                "chars": round(chars),
+                "tokens": round(chars / CHARS_PER_TOKEN),
+            }
+            for event, (runs, ms, chars) in sorted(events.executions.items(), key=lambda item: (-item[1][2], item[0]))
+        ],
+        "hook_overhead": _overhead_json(events, overhead, overhead_reason),
+        "enabled": [
+            {
+                "plugin": _name(plugin_id),
+                "sessions": count,
+                "share_pct": _share_pct(count, len(events.enabled)),
+            }
+            for plugin_id, count in sorted(enabled_counts.items(), key=lambda item: (-item[1], item[0]))
+        ],
+        "modules": [
+            {
+                "plugin": _name(name),
+                "version": _name_or_none(version),
+                "provenance": _name(provenance),
+                "sessions": len(sessions),
+                "events": [_name(item) for item in listed],
+            }
+            for (name, version, provenance), (sessions, listed) in _module_rows(events)
+        ],
+        "hook_runs": run_rows,
+        "hook_time": time_rows,
+        "skills": [
+            {"plugin": _name(name), "activations": count, "skills": len(used), "sessions": len(sessions)}
+            for name, (count, used, sessions) in sorted(summary.skills.items(), key=lambda item: (-item[1][0], item[0]))
+        ],
+        "loaded_sessions": total,
+        "sessions_without_plugin_loaded": summary.without_events,
+        "from_mirror": bool(events.native_lines),
+        "third_party_named": len(summary.names.by_hash),
+        "third_party_unnamed": summary.names.unnamed,
+        "hooks_unreadable": declared_commands(local)[1],
+        "unreadable_lines": events.unreadable,
+        "unreadable_transcript_lines": overhead.unreadable_transcripts if overhead is not None else 0,
+        "symlinked_transcripts": overhead.symlinked if overhead is not None else 0,
+    }
+
+
 # --- entry point -------------------------------------------------------------------
 
 
-def build_report(
+def _gather(
     capture: Path,
     project_filter: ProjectFilter | None,
     project_dir: Path | None,
-    local: LocalPlugins | None = None,
-) -> str:
-    """The whole `--plugins` view: load, recover names, read transcripts, format."""
+    local: LocalPlugins | None,
+) -> tuple[PluginEvents, LocalPlugins, HookOverhead | None, str | None]:
+    """Load the events, the local plugin files and the hook overhead that the text and the JSON view both print."""
     events = load_events(capture, project_filter)
     if local is None:
         # The label's project root, not the cwd (a subdirectory or a worktree still finds
@@ -1122,4 +1424,28 @@ def build_report(
             overhead = hook_overhead({load.session for load in events.loads if load.session}, dirs, local)
         else:
             reason = "no transcripts found for this project"
-    return format_plugin_report(events, local, overhead, reason)
+    return events, local, overhead, reason
+
+
+def build_report(
+    capture: Path,
+    project_filter: ProjectFilter | None,
+    project_dir: Path | None,
+    local: LocalPlugins | None = None,
+) -> str:
+    """The whole `--plugins` view: load, recover names, read transcripts, format."""
+    events, local, overhead, reason = _gather(capture, project_filter, project_dir, local)
+    links = overhead.symlinked if overhead is not None else 0
+    lines = overhead.unreadable_transcripts if overhead is not None else 0
+    return with_unreadable(format_plugin_report(events, local, overhead, reason), events.unreadable, lines, links)
+
+
+def build_json(
+    capture: Path,
+    project_filter: ProjectFilter | None,
+    project_dir: Path | None,
+    local: LocalPlugins | None = None,
+) -> dict[str, Any]:
+    """The whole `--plugins` view as one JSON-ready document (see `to_json`)."""
+    events, local, overhead, reason = _gather(capture, project_filter, project_dir, local)
+    return to_json(events, local, overhead, reason)

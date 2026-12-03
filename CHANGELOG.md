@@ -6,6 +6,124 @@ All notable changes to the `usage-observer` plugin. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-03
+
+A per-project spend budget with an alert on the cache line, new views and `--json` output for the model to read,
+date windows on the sessions and models views, and a stricter name cleaner in every view. No record shape was
+removed or changed: existing captures keep working.
+
+### Added
+
+- The status line shows a spend-budget alert while the cache line is on: `budget 84% $42.10 of $50.00 week` from 80% of the
+  per-project budget and `OVER budget ...` from 100%. The spend comes from `spend_budget.py status` at session start
+  plus the session's cost readings.
+- `report --unused` lists each skill and plugin listed in context with its activations in the `--since`/`--until` window and its fixed-context cost per session (an estimate from the listing line, next to the measured listing total), never-activated first, as a table or `--json`. It gives numbers only.
+- The doctor lists every install scope (user, project, local) that holds usage-observer for the project with its
+  version, warns when they differ or one is older than the running install, and prints the fix command per scope without
+  running it.
+- `report --subagents` splits each subagent type's failed tool calls into nonzero exit, permission refusal, timeout, tool error and unknown, as a table and in the new `--json` output.
+- `agent_eval_report.py` compares ticket outcomes by the crew's model and effort mix: per ticket done in a window, whether
+  it was reopened, the reviewer findings per round and the rounds to clean, as a table or `--json`.
+- `--since` and `--until` on `report --sessions` and `report --models` and on the `reflect_report.py` runner for
+  `sessions`, `subagents`, `models`, `tickets`, `prompts` and `digest` (the other views exit 2). The views print a
+  `window:` line and count requests kept for want of a timestamp. A windowed `--models` keeps the stop reasons of a step
+  with no request to pair, and an unpaired step in a window no longer counts as a request.
+- `--json` on `report --plugins`, `--subagents` (and `--personas`), `--skills` and `--sessions`: one document with a list
+  per block, named fields, numbers as numbers and null where the text prints a dash, so the model no longer reads the
+  widest tables by column. The `reflect_report.py` runner passes it for the same views, and the usage-reflection skill
+  points at it. `--sessions --json` stands alone.
+- `report --unused` also lists MCP servers: sessions that listed each server and sessions that called it, calls, failed
+  calls, measured characters per session and deferred tools. A server counts as unused only with no call in a window
+  where it was listed in at least 3 sessions. Refused character values and unreadable lines are counted in a note.
+- `spend_budget.py set --amount 50 --window week` writes the per-project spend budget (`clear` removes it); with no
+  command it prints the spend of the current window and the three before it, and `status` prints one JSON line for the
+  status line. The spend is a floor: a request that recorded no cost is missing from it.
+- The tool record's `report_views` lists every report view a Bash command chains, in order (at most 16); `report_view`
+  stays the first. Before this, only the first view was recorded. The scan after a runner stops at a stretch of more
+  than 4096 chars after the runner, so a command with a longer stretch records no view.
+
+### Fixed
+
+- The name cleaners (usage views, skill and agent names) drop more invisible code points, so a hidden sentence cannot
+  reach the model: the Braille blank, the Hangul and Khmer fillers, the Mongolian variation selectors, the tag
+  characters, the variation selectors outside an emoji, 38 Duployan letters with an empty glyph and a few more. A ZWJ or
+  ZWNJ between two ordinary characters (Persian, Hindi, emoji sequences) and the tag characters of a subdivision flag
+  stay; a tab, NBSP, other space or U+2028 becomes one space instead of being deleted, and a cut that ends on a space
+  shows the word and an ellipsis, with no space before it. The tool, ticket, context, quota and friction views and the capture key search run on the same cleaner.
+  Unassigned code points are still kept (see SECURITY.md).
+- The cache line shows a resumed subagent's first step as warm: a begin noted after a stop is the resume's own, and
+  several begins after one stop keep the resume's begin instead of moving it forward. A blank notice no longer shows a
+  toast, and a notice toast is printable ASCII only.
+- The plugin shows every `agent_telemetry:` warning from an appender run that exited 0 (a stuck rotation claim, rotate,
+  prune and lock warnings), not only the git notice.
+- The capture maintenance tools (`scrub_capture.py`, the doctor excerpt and content check, the
+  appender's claim release) open a path without blocking and check that it is a regular file, so a FIFO, device or
+  socket at the capture name no longer hangs them. A FIFO at `.git/info/exclude` now warns, and a rotation claim that
+  stays stuck warns once.
+- The doctor excerpt works under a strict umask: its work dir and files are private under any umask, and a copy swapped
+  after the check is caught by its change time as well. A repository git refuses as dubious ownership gets the
+  `safe.directory` advice, with a path placeholder, instead of a `git rm --cached` hint. A manifest, install record or
+  content report nested too deeply is unreadable, not a crash.
+- The tickets view marks a transcript read cut short by the size cap or an error with a gap, so an older Verdict is not
+  read as final; its active column is right-aligned and its effort column left-aligned.
+- Report minors: a freeze, projects or readings file removed between the look and the open is missing, not "not a
+  regular file"; a symlink loop at those paths is not a crash on Python 3.10 to 3.12; `--prompts` and `--friction` word
+  unreadable lines and symlinked transcripts like the other views, and `--prompts --json` prints session and prompt ids
+  uncut; the iterations and subagents By-session rows group by the whole session id; the plugin, skill, tool,
+  iteration and reasoning reports order timestamps by instant; a `? ?` cause is unknown, like `??`; the navigation
+  report keeps one leading slash and counts its unreadable lines; the context budget `--json` row names its transcript
+  without the project folder; the settings no-label error cleans the paths it prints; a project path over 200 units
+  finds its worktree sibling folders; the gap hint reads the split as whole tokens.
+- The capture exclude and the tracked check match a non-ASCII file name on a case-folding repository (the exclude
+  pattern can no longer miss a fold, and the tracked check fails closed).
+- The usage-reflection skill references state the unit of each figure (iterations are not requests, a sum over rows is
+  not per session), the scope of each view and a rule to quote a figure and a range whole.
+- `report --subagents` shows a dash instead of a flagged count on the main-loop row: a main-loop run is a whole prompt, so
+  its median is tiny and the count said nothing; the legend says so, and subagent rows are unchanged.
+- The usage views clean every name they print (model, tool, plugin, hook, session, folder and quota keys) at print
+  time, so a control or look-alike character in a capture cannot reach your terminal, and long names that differ only
+  after the cut stay apart.
+- The tickets view no longer times out with no output on a project with a very large transcript history: the scan has a
+  time budget (`--scan-seconds`), degrades with a progress note, and says how many subagent transcripts it left unread.
+- The report scripts no longer hang on a FIFO, device or link at an operator-file path (quota readings, project
+  groups, plugin report, `--freeze`).
+- The report readers strip a leading BOM, keep the first record of such a file, and count lines they could not read;
+  the capture views print an unreadable-lines note instead of changing totals silently.
+- A timestamp with no zone counts as UTC in every report reader, so results no longer depend on the `TZ` of the shell.
+- The coverage report and `agent_alert_calibration.py` show skipped lines and dropped records, survive a deeply nested
+  line, and clean the session id; a turn time out of bounds counts as no turn record, so the step span is used.
+- `report --prompts` explains why its two prompt measures disagree and checks the figure under the project filter.
+- The usage views count symlinked transcripts and cut-short reads instead of leaving them out silently: a project of
+  links says how many it left out (table and `--json`), and `--failures` with no failing call names the links.
+- `report --iterations --json` keeps the full session id, and its main-loop row shows a dash for the flagged count by
+  agent type. `report --subagents --json` carries `unattributed_calls`, and a run of question marks from the loader is an
+  unknown cause, not an error. `report --unused` never counts fewer activations for a plugin than it has sessions.
+- The doctor lists an install scope whose record is unrecognised or unreadable as unknown, not info. Its copy check and
+  excerpt read the file through the held work directory, so a path swapped for a link cannot change what is checked, and
+  the excerpt model pattern names the Fable and Mythos ids.
+- The exclude installer upgrades a stored broad `.scrub-*` block, narrows the leftover patterns to the real 8-character
+  tokens so `<capture>.scrub-notes.md` is no longer hidden, creates the file through a checked directory and refuses a
+  linked `.git/info`.
+- Project settings files are read only when you own them, they are not group- or world-writable and they are under
+  1 MiB; the no-label error names a settings file skipped for its mode.
+- The navigation report counts `sed` and `head` spans correctly (option clusters, ranges that end before they start,
+  reads that print no line) and no longer slows on tens of thousands of reads of one file.
+- A dated model id is read only when its tail is ASCII digits, so look-alike digits no longer pick a price row.
+- The tickets view shows rounds per ticket and findings per round; its total row shows a dash, not a blank, under
+  findings.
+- Report views order and label sessions by the parsed instant, not the raw timestamp text, and an unreadable stamp is
+  never first or last while a readable one exists.
+- The cache-misses report gives an agent-loop gap with no earlier split the missing request's own split. The cache line
+  keeps no stop when there is nothing to carry, prunes begins of subagents with no cache, and clears its read slots on a
+  new session and when switched off.
+- Rotation skips, with a warning, when it cannot create its claim, instead of rotating unguarded.
+
+### Changed
+
+- The documentation records what a live capture shows: a step record's usage carries no `speed` key (the skill-overhead
+  report stays a lower bound), pre-2.1.310 subagent requests are not re-keyed by token match (the match fails its
+  thresholds), and the extra cheap cache misses of some sessions are keyless subagent-loop pairs, not side requests.
+
 ## [0.7.0] - 2026-11-18
 
 A cache line that shows how long each prompt cache stays warm and what a cold return costs, and alerts for runaway

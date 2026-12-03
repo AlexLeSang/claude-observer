@@ -31,9 +31,12 @@ from typing import TYPE_CHECKING, Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
 import transcript_iterator as ti
-from agent_iteration_report import MAIN, format_table
+from agent_context_fill import label_of
+from agent_iteration_report import MAIN, format_table, unreadable_notes, with_unreadable
+from agent_usage_report import instant_key
 from model_prices import OUTPUT_PRICE_FACTOR, model_prices, prompt_tokens, speed_factor, unpriced_footer
-from safe_name import subagent_label
+from project_groups import worktree_siblings
+from safe_name import model_label, subagent_label
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -76,6 +79,9 @@ class ReasoningReport:
     messages: list[Message] = dataclasses.field(default_factory=list)
     requests: dict[str, RequestInfo] = dataclasses.field(default_factory=dict)  # request_id -> effort, cost
     without_counts: int = 0  # messages whose usage has no thinking_tokens
+    unreadable: int = 0  # capture lines that were not JSON objects
+    unreadable_transcripts: int = 0  # transcript lines that were not JSON objects
+    symlinked_transcripts: int = 0  # transcripts left out because they are symbolic links
 
 
 # --- loading ---------------------------------------------------------------------
@@ -131,16 +137,18 @@ def _directories(project_dir: Path | None, all_projects: bool) -> list[Path]:
             if project_dir.parent.is_dir()
             else []
         )
-    return [project_dir, *sorted(project_dir.parent.glob(f"{project_dir.name}--claude-worktrees-*"))]
+    return [project_dir, *worktree_siblings(project_dir)]
 
 
 def read_messages(directories: Iterable[Path], report: ReasoningReport) -> None:
     """Every assistant message of the directories' transcripts. A response repeated across files
     (same message id and requestId) is counted once, from the file holding its best copy, and a
     copy carrying thinking counts outranks one without them. Files are read one at a time, twice:
-    only the key -> owner table is held across files."""
-    contexts = [context for directory in directories for context in ti.discover_transcripts(directory)]
-    for context, events in ti.stream_owned_across_files(contexts, usable=_has_thinking_counts):
+    only the key -> owner table is held across files. Their unreadable lines are counted once, in
+    `report.unreadable_transcripts`."""
+    skipped = tr.Skipped()
+    contexts = [context for directory in directories for context in ti.discover_transcripts(directory, skipped=skipped)]
+    for context, events in ti.stream_owned_across_files(contexts, usable=_has_thinking_counts, skipped=skipped):
         subagent = MAIN if context.kind == "main" else subagent_label(context.agent_type, UNKNOWN_SUBAGENT)
         for event in events:
             counts = _thinking_tokens(event.usage)
@@ -151,7 +159,7 @@ def read_messages(directories: Iterable[Path], report: ReasoningReport) -> None:
                 Message(
                     session=context.session_id,
                     subagent=subagent,
-                    model=event.model or "?",
+                    model=model_label(event.model) if event.model else "?",
                     output=counts[0],
                     thinking=counts[1],
                     request_id=event.request_id,
@@ -160,14 +168,17 @@ def read_messages(directories: Iterable[Path], report: ReasoningReport) -> None:
                     price_factor=speed_factor(event.usage, event.model) if isinstance(event.usage, dict) else 1.0,
                 )
             )
+    report.unreadable_transcripts = skipped.lines
+    report.symlinked_transcripts = skipped.links
 
 
-def _records(capture: Path) -> Iterable[dict[str, Any]]:
-    yield from tr.capture_records(capture)
+def _records(capture: Path, skipped: tr.Skipped | None = None) -> Iterable[dict[str, Any]]:
+    yield from tr.capture_records(capture, skipped)
 
 
 def read_requests(capture: Path, project_filter: ProjectFilter | None, report: ReasoningReport) -> None:
-    for record in _records(capture):
+    skipped = tr.Skipped()
+    for record in _records(capture, skipped):
         for name, attrs in tr.iter_log_events(record.get("payload")):
             if name != tr.API_REQUEST:
                 continue
@@ -176,8 +187,9 @@ def read_requests(capture: Path, project_filter: ProjectFilter | None, report: R
             request_id = tr.as_str(attrs.get("request_id"))
             if request_id:
                 report.requests[request_id] = RequestInfo(
-                    tr.as_str(attrs.get("effort")), tr.as_cost(attrs.get("cost_usd"))
+                    label_of(attrs.get("effort")), tr.as_cost(attrs.get("cost_usd"))
                 )
+    report.unreadable = skipped.lines
 
 
 def build_report(
@@ -286,8 +298,8 @@ def _block(
     if limit is not None:
         latest: dict[str, str] = {}
         for message in report.messages:
-            latest[key(message)] = max(latest.get(key(message), ""), message.timestamp)
-        keys = sorted(totals, key=lambda k: (latest[k], k), reverse=True)
+            latest[key(message)] = max(latest.get(key(message), ""), message.timestamp, key=instant_key)
+        keys = sorted(totals, key=lambda k: (instant_key(latest[k]), k), reverse=True)
         if len(keys) > limit:
             note = f"; {len(keys) - limit:,} older not shown, raise --limit"
             keys = keys[:limit]
@@ -332,9 +344,10 @@ def _effort_block(report: ReasoningReport) -> list[str]:
 
 def format_report(report: ReasoningReport, limit: int | None = None) -> str:
     if not report.messages:
+        empty = "No assistant messages found."
         if report.without_counts:
-            return f"No assistant messages with thinking counts found ({report.without_counts:,} messages without)."
-        return "No assistant messages found."
+            empty = f"No assistant messages with thinking counts found ({report.without_counts:,} messages without)."
+        return with_unreadable(empty, report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts)
     total = Totals()
     for message in report.messages:
         total.add(message)
@@ -365,6 +378,7 @@ def format_report(report: ReasoningReport, limit: int | None = None) -> str:
     notes = []
     if report.without_counts:
         notes.append(f"  {report.without_counts:,} messages without thinking counts (left out)")
+    notes += unreadable_notes(report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts)
     if notes:
         blocks.append(["Notes", *notes])
     footer = unpriced_footer(total.unpriced_models)

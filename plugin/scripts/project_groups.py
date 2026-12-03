@@ -37,6 +37,8 @@ import stat
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import regular_file as rf
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
@@ -112,9 +114,14 @@ def load_overrides(path: Path) -> dict[str, str]:
     to non-empty strings raises `ProjectsFileError` naming the file: a wrong grouping must never
     be the silent fallback."""
     try:
-        raw = path.read_bytes()
-    except FileNotFoundError:
+        fd = rf.open_regular_if_present(path)  # never blocks on a FIFO; a link or device is refused
+    except OSError:
+        raise ProjectsFileError("projects file is not a regular file") from None
+    if fd is None:
         return {}
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            raw = handle.read()
     except OSError as err:
         raise ProjectsFileError(f"{path}: cannot be read ({type(err).__name__})") from None
     try:
@@ -144,10 +151,59 @@ def _scratch_of(rest: str, root: str) -> bool:
     return rest.startswith(root) and _SCRATCHPAD_TAIL.fullmatch(rest[len(root) :]) is not None
 
 
+CLAUDE_WORKTREE_MARK = WORKTREE_MARKERS[0]
+# A worktree folder name past 200 units is `<first 200 units>-<base-36 hash>` (`claude_slug`): when the project slug
+# leaves fewer than 19 units, the marker is cut short. Fewer than 10 units of it (`--claude-`) read like a project
+# directory named `.claude`, so such a name is not taken for a worktree.
+_MARK_CUT_MIN = 10
+_HASH_TAIL = re.compile(r"-[0-9a-z]+")
+
+
+def _cut_marker_index(slug: str) -> int:
+    """Where a `--claude-worktrees-` marker cut short by the 200-unit rule starts in `slug`, else -1. The slug must
+    be in the truncated shape (more than 200 units, ending `-<hash>`) and its first 200 units must end in
+    `--claude-w` up to `--claude-worktrees` (a complete marker is found by `find`, not here)."""
+    if _HASH_TAIL.fullmatch(slug[SLUG_MAX_UNITS:]) is None:  # at most 200 units: nothing after them
+        return -1
+    head = slug[:SLUG_MAX_UNITS]
+    for length in range(len(CLAUDE_WORKTREE_MARK) - 1, _MARK_CUT_MIN - 1, -1):
+        if head.endswith(CLAUDE_WORKTREE_MARK[:length]):
+            return SLUG_MAX_UNITS - length
+    return -1
+
+
 def _marker_index(slug: str) -> int:
     positions = [slug.find(marker) for marker in WORKTREE_MARKERS]
     found = [p for p in positions if p >= 0]
-    return min(found) if found else -1
+    return min(found) if found else _cut_marker_index(slug)
+
+
+def claude_worktree_root(name: str) -> str:
+    """The project slug a `--claude-worktrees-` folder name belongs to (whole name when it is no such folder), also
+    when the 200-unit rule cut the marker short."""
+    cut = name.find(CLAUDE_WORKTREE_MARK)
+    if cut < 0:
+        cut = _cut_marker_index(name)
+    return name if cut < 0 else name[:cut]
+
+
+def worktree_siblings(project_dir: Path) -> list[Path]:
+    """The worktree folders beside `project_dir` that are named for it, sorted: `<name>--claude-worktrees-*`, and the
+    form Claude Code gives a worktree whose long path it truncated and hashed (marker cut short; see
+    `_cut_marker_index`). A project whose own slug passed 200 units has a hashed folder name, and its worktree
+    folders share only that 200-unit head with any other long path: they are not told apart by name and are not
+    listed. An unreadable parent has none."""
+    name = project_dir.name
+    try:
+        candidates = sorted(project_dir.parent.iterdir())
+    except OSError:
+        return []
+    return [
+        path
+        for path in candidates
+        if path.name.startswith(name + CLAUDE_WORKTREE_MARK)
+        or (path.name.startswith(name) and _cut_marker_index(path.name) == len(name))
+    ]
 
 
 def _scratchpad_rest(slug: str) -> str | None:
@@ -224,13 +280,17 @@ def this_project(
     directory, so nothing of another project is read for it."""
     resolved = cwd.resolve()
     slug = slug_of(cwd)
-    rest = _drop_scratchpad(slug)
-    grouped = group_of(slug, known, overrides)
-    if slug != rest and not _scratchpad_shape(resolved):
+    # The scratchpad directory is named in full on disk, but its transcript folder slug is cut at 200 units (its
+    # `-scratchpad` tail with it) for a long project: read the project off the real path then, not off the slug.
+    shape = _scratchpad_shape(resolved)
+    judged = _untruncated_scratchpad_slug(resolved) if shape else slug
+    rest = _drop_scratchpad(judged)
+    grouped = group_of(judged, known, overrides)
+    if judged != rest and not shape:
         return slug  # before the overrides: they too fold only the own uid's scratchpad
     if overrides and any(_has_prefix(rest, prefix) for prefix in overrides):
         return grouped
-    if slug != rest:
+    if judged != rest:
         # a worktree slug cuts at its marker by name alone, so the session must exist on disk
         if _marker_index(rest) >= 0 and not _scratchpad_session_exists(resolved, projects_root):
             return slug
@@ -238,7 +298,9 @@ def this_project(
     if _marker_index(rest) > 0:
         main = _worktree_project(resolved)
         return grouped if main is not None and main == grouped else slug
-    return grouped if rest in set(known) else slug
+    # a worktree whose path is so long that its folder name lost the marker: only the checkout on disk says
+    main = _worktree_project(resolved) if len(rest) > SLUG_MAX_UNITS else None
+    return main if main is not None else (grouped if rest in set(known) else slug)
 
 
 # the directories under a project's main checkout where its git worktrees live (Claude Code's own layout is the first)
@@ -290,7 +352,7 @@ def _worktree_project(cwd: Path) -> str | None:
                 target = _gitdir_of(parent.joinpath(*tail[: len(layout) + 1]))
                 if target is not None and target.is_dir() and target.parent == (git_dir / "worktrees").resolve():
                     return slug_of(parent)
-            except (OSError, ValueError):
+            except (OSError, RuntimeError, ValueError):  # RuntimeError: a symlink loop before Python 3.13
                 continue  # an unreadable or odd gitdir: not this ancestor's worktree
     return None
 
@@ -307,6 +369,11 @@ def _scratchpad_shape(cwd: Path) -> bool:
         and re.fullmatch(r"-[A-Za-z0-9-]*", parts[3]) is not None
         and _SCRATCHPAD_TAIL.fullmatch("-" + parts[4] + "-" + parts[5]) is not None
     )
+
+
+def _untruncated_scratchpad_slug(cwd: Path) -> str:
+    """The slug of a scratchpad `cwd` (already of `_scratchpad_shape`) as it would read with no 200-unit cut."""
+    return f"-tmp-claude-{os.getuid()}-{cwd.parts[3]}-{cwd.parts[4]}-{cwd.parts[5]}"
 
 
 def _scratchpad_session_exists(cwd: Path, projects_root: Path | None) -> bool:

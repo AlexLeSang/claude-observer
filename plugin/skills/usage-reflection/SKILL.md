@@ -11,9 +11,13 @@ Answer from this project's own capture, through one runner. Never start the rece
 
 Run from the project directory, with the absolute plugin path, unquoted, view first:
 
-`<python> -B ${CLAUDE_PLUGIN_ROOT}/scripts/reflect_report.py <view> [--limit N]`
+`<python> -B ${CLAUDE_PLUGIN_ROOT}/scripts/reflect_report.py <view> [--limit N] [--json]`
 
-`<python>` is `python3`; if that is missing or older than 3.10, `python`, then `py -3`. `--limit` defaults to 5 rows per list. Pick views by the question:
+`<python>` is `python3`; if that is missing or older than 3.10, `python`, then `py -3`. `--limit` defaults to 5 rows per list.
+
+For `plugins`, `subagents`, `skills` and `sessions`, add `--json`: the view prints one JSON document (after the `source:` line) with a named field for each figure of the text view, no column width or row cap; a subagent, model or tool name over 64 characters ends in an ellipsis as in the text, but a skill name over 64 characters is cut at 64 with no ellipsis; in either case two long names that share their start can be one row (for skills, distinct long names merge into one row), while session ids are whole. Read it by its field names and quote a value as given; `null` is a figure that does not exist (the text shows `-`), a `message` field holds the one line the text prints for an empty view, and `--limit` there caps only the sessions of `subagents`, `skills` and `sessions`. Only those four views take `--json` (the runner exits 2 for the others).
+
+For "this week", "since Monday" or any other period, add `--since T` and/or `--until T` after the view to the same command, instead of adding rows up by hand. `T` is an ISO-8601 date or time (`2026-10-01`, `2026-10-01T09:30:00Z`); a date alone means 00:00 UTC, so `--until 2026-10-08` leaves out most of that day; a value with no zone is UTC; both ends are inclusive. Only `sessions`, `subagents`, `models`, `tickets`, `prompts` and `digest` take them (the runner exits 2 for the other views). Name the window you passed in the answer (`sessions` and `models` print it on a `window:` line, `tickets` and `digest` in their heading; `subagents` and `prompts` print none), and quote the note when requests with no usable timestamp were kept in the window. `digest` without a window is the last 7 days. Pick views by the question:
 
 | Question | Views | Read |
 | --- | --- | --- |
@@ -42,7 +46,8 @@ For "what is the cache line under my prompt, how long is my cache warm, what doe
 
 - Use only this project's data. The first output line, `source: <capture> view: --<view>`, names where each number came from; cite the view and source for every number.
 - Without a project label the output has a `warning: --all-projects reads every project's data` line; the capture is already this project's, so it is not a finding. With a label it has `project filter: <label> -- kept N by label, M by session; dropped K` instead: the dropped records belong to other projects and are not counted.
-- Lead with at most three findings. Each is a number, why it matters and one concrete action.
-- Never advise switching models or effort.
+- Lead with the findings that would change what the user does next. Each is a number, why it matters and one concrete action.
+- Do not recommend a model or effort change: these views show what a setting spends, never whether its answers were better.
 - A `sessions` hint line is quoted as printed, with its session label and the count of sessions it fires on; say what it counts, never what it means for the future.
 - Say when a figure is partial, a lower bound (`$x+`, requests without cost) or unpriced, and when the current session is still growing.
+- Quote a figure exactly as printed, with its unit and the scope of its row (the rows shown, or the whole capture); never round or restate it (`26.9K` is not `32K`, `21.5%` is not `20%`), and report a range as the range, never as its top figure. The reference file's "Units and scope" list says what each column counts.

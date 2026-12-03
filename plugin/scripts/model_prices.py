@@ -70,6 +70,7 @@ from typing import Final, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
+from safe_name import model_label
 
 
 # Adding or removing a row here means updating the priced-models list in the
@@ -132,7 +133,7 @@ OUTPUT_PRICE_FACTOR: Final[float] = 5.0  # output price per MTok = 5 x input pri
 
 # What may follow a table id: nothing, a context-window suffix (`[1m]`), or a dated
 # snapshot (`-20251101`, optionally with the suffix). Anything else is another model.
-_ID_TAIL: Final[re.Pattern[str]] = re.compile(r"(-\d{8})?(\[.*\])?")
+_ID_TAIL: Final[re.Pattern[str]] = re.compile(r"(-[0-9]{8})?(\[.*\])?")
 
 
 def _is_model(model: str, prefix: str) -> bool:
@@ -240,13 +241,6 @@ def usage_tokens(block: Mapping[str, object], key: str) -> float:
     """`token_count` of `block[key]`, counting a refusal once per (block, key): the one way the
     reports read a usage field, since one message's fields are read more than once."""
     return token_count(block.get(key), owner=block, field=key)
-
-
-def model_label(model: str) -> str:
-    """A model id for a text report: each non-printable character (a newline, an escape) becomes
-    `?`, so an id from a transcript cannot add a line or send a terminal escape (the
-    rule of `agent_context_fill.text_of`)."""
-    return model if model.isprintable() else "".join(c if c.isprintable() else "?" for c in model)
 
 
 def cache_write_equivalent(usage: Mapping[str, object]) -> tuple[float, float]:

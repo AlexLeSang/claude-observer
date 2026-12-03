@@ -6,7 +6,13 @@
 import type { EngineInterface } from 'claude-code'
 
 export type Feed = {
-  store: Pick<EngineInterface['store'], 'get' | 'set' | 'delete'>
+  // The plain forms: since 2.1.333 the engine's own types are overloaded (compare-and-set with `isVersioned` and
+  // `ifVersion`), which a one-form wrapper in observer.ts cannot satisfy. The plain forms answer as before.
+  store: {
+    get: (key: string) => Promise<unknown>
+    set: (key: string, value: unknown) => Promise<void>
+    delete: (key: string) => Promise<void>
+  }
   state: { set: (key: { readonly plugin: 'usage-observer'; readonly key: 'alerts' }, value: { lines: string[] }) => Promise<unknown> }
   ui: Pick<EngineInterface['ui'], 'log' | 'status'>
   session: Pick<EngineInterface['session'], 'id'>

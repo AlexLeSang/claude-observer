@@ -44,6 +44,13 @@ build). Only the first 400 characters of the real prompt text are searched. Each
 cost and requests per phase (`$cost/requests`, `$x+` or `-` as in the cost column) next to the total, so a ticket's
 review cost sits beside its build cost. Rows of `(unattributed)` are not split.
 
+Rounds (per ticket, `rounds` column): the review-phase sessions plus the review-phase runs of the ticket, by the
+phase test above and below, so it counts what the `review` cost column holds (parallel reviewers of one round each
+count; fix rounds are not counted). Findings (`findings` column, per round, oldest first): the majors and minors of
+the `Verdict:` line of the unit's last assistant text message, parsed by the closed grammar of
+`agent_eval_report.parse_verdict` (`Verdict: MAJORS <n>, MINORS <m>` and its other documented forms); no such line,
+any other wording, a message over MAX_FINAL_CHARS or a dropped transcript line after the last message is `?`.
+
 Subagent runs: the Agent tool's subagents export under the launching session's id, so an
 orchestrator session holds executors and reviewers of many tickets. Their requests are tied to the
 subagent transcript `<session>/subagents/agent-<id>.jsonl` (an `api_request`'s `request_id` equals a
@@ -88,32 +95,46 @@ import os
 import re
 import stat
 import sys
+import time
 from array import array
 from bisect import bisect_left
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transcript_iterator as ti
-from agent_iteration_report import format_table, plural
-from agent_session_report import Capture, Request, Session, Spawn
+from agent_iteration_report import format_table, plural, unreadable_notes, with_unreadable
+from agent_session_report import Capture, Request, Session, Spawn, event_prompts
 from agent_session_report import build_report as build_session_report
-from safe_name import clean_name
+from agent_usage_report import instant_key
+from project_groups import worktree_siblings
+from safe_name import clean_line, clean_name
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator
+    from collections.abc import Callable, Iterable, Iterator
+    from typing import BinaryIO
 
 UNATTRIBUTED: Final[str] = "(unattributed)"  # an sdk session whose transcript was read and names nothing
+# The subagent transcripts get at most this share of a time budget, so the sessions keep the rest.
+SUBAGENT_BUDGET_SHARE: Final[float] = 0.5
 UNATTRIBUTED_INTERACTIVE: Final[str] = "(unattributed: interactive)"
 UNATTRIBUTED_NO_TRANSCRIPT: Final[str] = "(unattributed: sdk, no transcript)"
+# A session whose transcript the scan did not get to before its time budget ran out.
+UNATTRIBUTED_NOT_SCANNED: Final[str] = "(unattributed: not scanned)"
 INTERACTIVE_PREFIX: Final[str] = "interactive-"
 UNKNOWN_STATUS: Final[str] = "?"
 DEFAULT_TICKET_LIMIT: Final[int] = 20
 NONE: Final[str] = "-"
 MODEL_PREFIX: Final[str] = "claude-"
 SDK_SOURCE: Final[str] = "sdk"
+# The final message of a reviewer is read for its `Verdict:` line only up to this size; a longer one is unknown
+# (never cut and read: the line that matters could be the one cut off).
+MAX_FINAL_CHARS: Final[int] = 64 * 1024
+MAX_FINDINGS_SHOWN: Final[int] = 6  # rounds listed in the findings cell; the rest is `+N`
+# (majors, minors) of a round's `Verdict:` line; minors is None when the line gives none; None when unknown.
+Verdict = tuple[int, int | None] | None
 
 
 def is_unattributed(ticket: str) -> bool:
@@ -492,12 +513,23 @@ def _prompt_text(message: object) -> str | None:
     return real_prompt_text(message.get("content") if isinstance(message, dict) else None)
 
 
+def _skip_rest_of_line(fh: BinaryIO) -> int:
+    """Read past the rest of an over-long line, a chunk at a time (never held whole); the bytes read."""
+    read = 0
+    line = b"x"
+    while line and not line.endswith(b"\n"):
+        line = fh.readline(_READ_CHUNK)
+        read += len(line)
+    return read
+
+
 def _scan_records(path: Path, root: Path | None = None) -> Iterator[dict[str, object] | None]:
     """The JSON objects of a JSONL transcript, bounded, and `None` for each line dropped on the way.
 
     A symlink or non-regular file reads as empty, and so does a file below a symlinked directory when `root` (the
     project directory it was listed under) is given: the shared `ti.open_regular`. A line over MAX_LINE_BYTES is
-    dropped and never held whole (a 300 MB single line took 737 MB); reading stops after MAX_TRANSCRIPT_BYTES. A line that is not JSON (bad
+    dropped and never held whole (a 300 MB single line took 737 MB); reading stops after MAX_TRANSCRIPT_BYTES
+    (with a final `None` when data was left, as for a read error). A line that is not JSON (bad
     UTF-8, a torn line) is dropped too. Each drop yields `None`, so a reader of "the first X" knows a line it
     never saw may have been it. A blank line and a JSON line that is not an object are skipped silently."""
     fd = ti.open_regular(path, root)  # the shared choke point; never blocks on a FIFO
@@ -510,11 +542,11 @@ def _scan_records(path: Path, root: Path | None = None) -> Iterator[dict[str, ob
                 line = fh.readline(MAX_LINE_BYTES + 1)
                 if not line:
                     return
+                # a UTF-8 BOM before the first record, as `read_jsonl` accepts
+                line = line.removeprefix(b"\xef\xbb\xbf") if total == 0 else line
                 total += len(line)
                 if len(line) > MAX_LINE_BYTES and not line.endswith(b"\n"):
-                    while line and not line.endswith(b"\n"):  # drop the rest of the line, a chunk at a time
-                        line = fh.readline(_READ_CHUNK)
-                        total += len(line)
+                    total += _skip_rest_of_line(fh)
                     yield None
                     continue
                 if not line.strip():
@@ -526,8 +558,10 @@ def _scan_records(path: Path, root: Path | None = None) -> Iterator[dict[str, ob
                     continue
                 if isinstance(parsed, dict):
                     yield parsed
+            if fh.read(1):  # stopped at the cap with data left: the unread rest is a gap
+                yield None
     except OSError:
-        return
+        yield None  # a read error mid-file: the rest is a gap
 
 
 def _read_meta(path: Path, root: Path | None = None) -> dict[str, object]:
@@ -547,12 +581,19 @@ def _read_meta(path: Path, root: Path | None = None) -> dict[str, object]:
     return meta if isinstance(meta, dict) else {}
 
 
-def read_evidence(path: Path) -> Evidence:
-    """First user prompt, first git branch and `git commit` commands of one transcript."""
+def read_evidence(path: Path, done: Callable[[Evidence], bool] | None = None) -> Evidence:
+    """First user prompt, first git branch and `git commit` commands of one transcript.
+
+    `done`, when given, is asked after each record once the first user record has been read; when it says the
+    evidence so far settles the session, the rest of the transcript is not read. The prompt and the first branch
+    never change once read, so only the commits can differ from a full read, and `done` must be true only when
+    no commit could change the answer."""
     evidence = Evidence()
     seen_prompt = False
     dropped = False  # a line was dropped before any user record: the next user record may not be the first
     for record in _scan_records(path):
+        if seen_prompt and done is not None and done(evidence):
+            break
         if record is None:
             dropped = True
             continue
@@ -567,22 +608,103 @@ def read_evidence(path: Path) -> Evidence:
             evidence.prompt = _prompt_text(message)
             evidence.command = slash_command(message.get("content") if isinstance(message, dict) else None)
         elif record.get("type") == "assistant":
-            message = record.get("message")
-            blocks = message.get("content") if isinstance(message, dict) else None
-            for block in blocks if isinstance(blocks, list) else []:
-                if not (isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "Bash"):
-                    continue
-                tool_input = block.get("input")
-                command = tool_input.get("command") if isinstance(tool_input, dict) else None
-                if isinstance(command, str) and "git commit" in command and command not in evidence.commits:
+            for command in _commit_commands(record):
+                if command not in evidence.commits:
                     evidence.commits.append(command)
     return evidence
 
 
+def _assistant_text(record: dict[str, object]) -> str | None:
+    """The text of an assistant record (its text blocks joined by a newline), None when it has none."""
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content or None
+    if not isinstance(content, list):
+        return None
+    parts = [
+        b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+    ]
+    return "\n".join(parts) if parts else None
+
+
+class FinalMessage:
+    """The last assistant text of a transcript, fed record by record (a dropped line is `None`).
+
+    The text is what a reviewer last said. It is not known when a line was dropped after the last text seen (the
+    line may have been the real final message) or when the text is over MAX_FINAL_CHARS (never cut)."""
+
+    def __init__(self) -> None:
+        self.text: str | None = None
+        self.known = True
+
+    def see(self, record: dict[str, object] | None) -> None:
+        if record is None:
+            self.known = False
+            return
+        if record.get("type") != "assistant":
+            return
+        text = _assistant_text(record)
+        if text is None:
+            return
+        if len(text) > MAX_FINAL_CHARS:
+            self.text, self.known = None, False
+        else:
+            self.text, self.known = text, True
+
+    def verdict(self) -> Verdict:
+        """The `Verdict:` line of the final message by the closed grammar of the eval view, else unknown."""
+        if not self.known or self.text is None:
+            return None
+        import agent_eval_report  # noqa: PLC0415 -- cycle: it imports this module for its rows
+
+        return agent_eval_report.parse_verdict(self.text)
+
+
+def read_final_verdict(path: Path) -> Verdict:
+    """The `Verdict:` of the last assistant message of one transcript (read whole, bounded as `_scan_records`)."""
+    final = FinalMessage()
+    for record in _scan_records(path):
+        final.see(record)
+    return final.verdict()
+
+
+def _commit_commands(record: dict[str, object]) -> Iterator[str]:
+    """The Bash commands of an assistant record that run `git commit`."""
+    message = record.get("message")
+    blocks = message.get("content") if isinstance(message, dict) else None
+    for block in blocks if isinstance(blocks, list) else []:
+        if not (isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") == "Bash"):
+            continue
+        tool_input = block.get("input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if isinstance(command, str) and "git commit" in command:
+            yield command
+
+
 def _project_directories(project_dir: Path) -> list[Path]:
     """The project directory and its worktree siblings that exist; a symlinked sibling is not followed."""
-    siblings = sorted(project_dir.parent.glob(f"{project_dir.name}--claude-worktrees-*"))
+    siblings = worktree_siblings(project_dir)
     return [d for d in [project_dir, *(s for s in siblings if not s.is_symlink())] if d.is_dir()]
+
+
+def count_links(project_dir: Path | None) -> int:
+    """The transcripts under the project directory and its worktree siblings that are left out for a symbolic
+    link, counted by the discovery every other view uses (`ti.discover_transcripts`): a transcript, a session
+    directory or a `subagents` directory that is a link. This view's own readers skip them without counting."""
+    if project_dir is None:
+        return 0
+    counter = _Links()
+    for directory in _project_directories(project_dir):
+        ti.discover_transcripts(directory, skipped=counter)
+    return counter.links
+
+
+@dataclasses.dataclass
+class _Links:
+    """The counter `ti.discover_transcripts` adds to."""
+
+    links: int = 0
 
 
 def transcript_index(project_dir: Path | None) -> dict[str, Path]:
@@ -606,6 +728,7 @@ class SubRun:
     agent_type: str | None = None  # `.meta.json` `agentType`
     phase: str | None = None  # REVIEW or FIX when the run says so, else None
     type_from_spawn: bool = False  # `agent_type` came from an `agent_spawn` record, not a transcript
+    verdict: Verdict = None  # the `Verdict:` of the run's final message; None when unknown (and without transcript)
 
 
 def is_reviewer_type(agent_type: str | None) -> bool:
@@ -648,7 +771,10 @@ def _subagent_transcripts(directory: Path, sessions: set[str]) -> Iterator[tuple
 
 
 def read_subagent_runs(
-    project_dir: Path | None, sessions: set[str]
+    project_dir: Path | None,
+    sessions: set[str],
+    deadline: Callable[[], bool] | None = None,
+    unread: set[tuple[str, str]] | None = None,
 ) -> tuple[dict[tuple[str, str], SubRun], dict[tuple[str, str], tuple[str, str]]]:
     """(session, agent id) -> SubRun, and request id -> (session, agent id), for the subagent
     transcripts `<session>/subagents/agent-<id>.jsonl` of `sessions` (project directory and its worktree
@@ -656,28 +782,37 @@ def read_subagent_runs(
     the rule of `--iterations`), else a `task/<id>-` branch on its records. A request id found in two
     transcripts of one session belongs to the first one read: the project directory before its worktree
     siblings (sorted), transcripts in sorted order, so the choice is deterministic and a request is never
-    counted twice."""
+    counted twice. `deadline`, when given and true, ends the reading: the runs read so far are returned and
+    the rest stay in their sessions; their (session, agent id) go into `unread`, when given."""
     runs: dict[tuple[str, str], SubRun] = {}
     by_request: dict[tuple[str, str], tuple[str, str]] = {}
     if project_dir is None or not sessions:
         return runs, by_request
+    stopped = False
     for directory in _project_directories(project_dir):
         for session_id, transcript_path in _subagent_transcripts(directory, sessions):
             key = (session_id, transcript_path.stem.removeprefix("agent-"))
-            if key not in runs:
+            stopped = stopped or (deadline is not None and deadline())  # once spent, the budget stays spent
+            if stopped:
+                if unread is not None and key not in runs:
+                    unread.add(key)
+            elif key not in runs:
                 runs[key] = _read_run(transcript_path, directory, key, by_request)
     return runs, by_request
 
 
 def _scan_subagent(
     transcript_path: Path, directory: Path, key: tuple[str, str], by_request: dict[tuple[str, str], tuple[str, str]]
-) -> tuple[str | None, list[str]]:
-    """The dispatch prompt and the branches of one subagent transcript; its request ids go to `by_request`."""
+) -> tuple[str | None, list[str], Verdict]:
+    """The dispatch prompt, the branches and the final verdict of one subagent transcript; its request ids go to
+    `by_request`."""
     prompt: str | None = None
     branches: list[str] = []
+    final = FinalMessage()
     seen_prompt = False
     dropped = False  # as in `read_evidence`: no dispatch prompt after a dropped line
     for record in _scan_records(transcript_path, directory):
+        final.see(record)
         if record is None:
             dropped = True
             continue
@@ -690,7 +825,7 @@ def _scan_subagent(
         elif record.get("type") == "user" and not seen_prompt:
             seen_prompt = True
             prompt = None if dropped else _prompt_text(record.get("message"))
-    return prompt, branches
+    return prompt, branches, final.verdict()
 
 
 def _run_ticket(description: str | None, prompt: str | None, branches: list[str]) -> tuple[str | None, str | None]:
@@ -712,10 +847,10 @@ def _read_run(
 ) -> SubRun:
     meta = _read_meta(transcript_path.with_suffix(".meta.json"), directory)
     description = _meta_str(meta, "description")
-    prompt, branches = _scan_subagent(transcript_path, directory, key, by_request)
+    prompt, branches, verdict = _scan_subagent(transcript_path, directory, key, by_request)
     # `.meta.json` is untrusted: a non-string `agentType` is no type at all.
     agent_type = clean_name(meta.get("agentType"))
-    run = SubRun(agent_type=agent_type, phase=_sub_phase(agent_type, description, prompt, branches))
+    run = SubRun(agent_type=agent_type, phase=_sub_phase(agent_type, description, prompt, branches), verdict=verdict)
     run.ticket, run.source = _run_ticket(description, prompt, branches)
     return run
 
@@ -791,13 +926,20 @@ def _front_matter_status(path: Path) -> str | None:
                 value = value[1 : value.find(value[0], 1)]  # a quoted value; a trailing comment is dropped
             else:
                 value = _COMMENT_RE.sub("", value)
-            value = "".join(c for c in value if c.isprintable())
-            value = " ".join(value.split())[:STATUS_MAX_CHARS]
+            value = clean_line(value, STATUS_MAX_CHARS)
             return value or None
     return None
 
 
 # --- report ------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class ReviewRound:
+    """One review round of a ticket: a review-phase session or run. `start` (epoch seconds) orders the rounds."""
+
+    start: float
+    verdict: Verdict
 
 
 @dataclasses.dataclass
@@ -818,8 +960,17 @@ class TicketRow:
     phase_cost: defaultdict[str, float] = dataclasses.field(default_factory=lambda: defaultdict(float))
     phase_requests: Counter[str] = dataclasses.field(default_factory=Counter)
     phase_uncosted: Counter[str] = dataclasses.field(default_factory=Counter)
+    review_rounds: list[ReviewRound] = dataclasses.field(default_factory=list)
 
-    def add(self, session: Session, source: str | None, phase: str = BUILD, *, run: bool = False) -> None:
+    @property
+    def rounds(self) -> int:
+        return len(self.review_rounds)
+
+    def add(
+        self, session: Session, source: str | None, phase: str = BUILD, *, run: bool = False, verdict: Verdict = None
+    ) -> None:
+        if phase == REVIEW and not is_unattributed(self.ticket):
+            self.review_rounds.append(ReviewRound(_start(session), verdict))
         self.phase_cost[phase] += session.cost
         self.phase_requests[phase] += session.requests
         self.phase_uncosted[phase] += session.uncosted
@@ -843,6 +994,11 @@ class TicketRow:
 class TicketReport:
     rows: list[TicketRow]
     no_transcripts: bool = False
+    scanned: int = 0  # sessions whose transcript was read
+    not_scanned: int = 0  # sessions the time budget left unread
+    runs_skipped: int = 0  # subagent transcripts the time budget left unread (their cost stays in the session's row)
+    unreadable: int = 0  # capture lines that were not JSON objects
+    symlinked: int = 0  # transcripts left out because they are symbolic links
 
     @property
     def uncosted(self) -> int:
@@ -850,35 +1006,58 @@ class TicketReport:
 
 
 def _parse(timestamp: str) -> datetime | None:
+    """An ISO-8601 time as an aware datetime; a value with no zone is UTC, whatever the machine's zone."""
     try:
-        return datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
     except ValueError:
         return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _start(session: Session) -> float:
+    """The time of the first request, epoch seconds (0 when it has none that can be read)."""
+    if session.stamps:
+        return min(session.stamps)
+    first = _parse(session.first)
+    return first.timestamp() if first else 0.0
 
 
 def _span(session: Session) -> float:
+    """First-to-last request time. The parsed stamps (epoch seconds) order mixed UTC offsets by instant,
+    which the `first`/`last` strings do not; a session built without stamps falls back to those strings."""
+    if session.stamps:
+        return max(session.stamps) - min(session.stamps)
     first, last = _parse(session.first), _parse(session.last)
     if first is None or last is None:
         return 0.0
-    try:
-        return max((last - first).total_seconds(), 0.0)
-    except TypeError:  # one naive, one aware
-        return 0.0
+    return max((last - first).total_seconds(), 0.0)
 
 
 @dataclasses.dataclass(frozen=True)
 class Placement:
-    """Where a subagent run's requests are counted: its ticket, what attributed it and its phase."""
+    """Where a subagent run's requests are counted: its ticket, what attributed it, its phase and its verdict."""
 
     ticket: str
     source: str
     phase: str
+    verdict: Verdict = None
 
 
 class _Placer:
     """Attributes the sessions of a capture and routes the requests of subagent runs to pseudo-sessions."""
 
-    def __init__(self, capture: Capture, project_dir: Path | None) -> None:
+    def __init__(
+        self,
+        capture: Capture,
+        project_dir: Path | None,
+        budget_seconds: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._clock = clock
+        self._start = clock()
+        self._budget = budget_seconds
+        self.evidence: dict[str, Evidence] = {}  # each transcript is read once
+        self.skipped: set[str] = set()  # sessions the budget left unread
         self.sdk_sessions = {r.session for r in capture.requests if r.source == SDK_SOURCE}
         self.paths = transcript_index(project_dir)
         self.parents: dict[str, tuple[Attribution | None, str]] = {}
@@ -890,14 +1069,40 @@ class _Placer:
         self.split_from: set[str] = set()
         self.run_counter = itertools.count()
 
+    def expired(self, share: float = 1.0) -> bool:
+        """Whether `share` of the time budget has passed (always False without a budget)."""
+        return self._budget is not None and self._clock() - self._start >= self._budget * share
+
+    def _evidence(self, session: str, path: Path) -> Evidence | None:
+        """The evidence of a session's transcript, read once and only as far as it settles the ticket; None when
+        the time budget ran out before this session was reached."""
+        found = self.evidence.get(session)
+        if found is not None:
+            return found
+        if self.expired():
+            self.skipped.add(session)
+            return None
+        interactive = session not in self.sdk_sessions  # an interactive prompt never names the ticket
+
+        memo: list[object] = []  # [branch, answer]: the prompt is fixed once read and the branch changes at most once
+
+        def settled(evidence: Evidence) -> bool:
+            if memo and memo[0] == evidence.branch:
+                return bool(memo[1])
+            answer = attribute_ticket(None if interactive else evidence.prompt, evidence.branch, ()) is not None
+            memo[:] = [evidence.branch, answer]
+            return answer
+
+        found = self.evidence[session] = read_evidence(path, settled)
+        return found
+
     def parent(self, session: str) -> tuple[Attribution | None, str]:
         """The attribution and phase of a whole session (sdk sessions with a transcript only)."""
         if session not in self.parents:
             path = self.paths.get(session) if session in self.sdk_sessions else None
-            if path is None:
+            if path is None or (evidence := self._evidence(session, path)) is None:
                 self.parents[session] = (None, BUILD)
             else:
-                evidence = read_evidence(path)
                 self.parents[session] = (
                     attribute_ticket(evidence.prompt, evidence.branch, evidence.commits),
                     classify_phase(evidence.prompt, evidence.command),
@@ -917,15 +1122,25 @@ class _Placer:
             return found.ticket, found.source, phase
         path = self.paths.get(session)
         if session in self.sdk_sessions:
+            if session in self.skipped:
+                return UNATTRIBUTED_NOT_SCANNED, None, phase
             return (UNATTRIBUTED if path else UNATTRIBUTED_NO_TRANSCRIPT), None, phase
-        if path is None:
-            return UNATTRIBUTED_INTERACTIVE, None, phase
-        evidence = read_evidence(path)
+        evidence = self._evidence(session, path) if path else None
+        if evidence is None:
+            return (UNATTRIBUTED_NOT_SCANNED if path else UNATTRIBUTED_INTERACTIVE), None, phase
         phase = classify_phase(evidence.prompt, evidence.command)
         branch_or_commit = attribute_ticket(None, evidence.branch, evidence.commits)
         if branch_or_commit:
             return branch_or_commit.ticket, INTERACTIVE_PREFIX + branch_or_commit.source, phase
         return UNATTRIBUTED_INTERACTIVE, None, phase
+
+    def session_verdict(self, session: str) -> Verdict:
+        """The `Verdict:` of a review session's final message: its transcript is read whole (attribution stops
+        early), unless the time budget has passed or there is no transcript."""
+        path = self.paths.get(session)
+        if path is None or self.expired():
+            return None
+        return read_final_verdict(path)
 
     def _run_key(self, request: Request) -> tuple[str, str] | None:
         if request.agent:
@@ -960,19 +1175,22 @@ class _Placer:
         # The step's own reviewer subagent beats a spawn type that left the run without a phase (a
         # general-purpose spawn); a transcript's own type still wins over the step.
         own = REVIEW if run.phase is None and run.type_from_spawn and is_reviewer_type(request.subagent) else None
-        self.placed[pseudo] = Placement(ticket, source, run.phase or own or session_phase)
+        self.placed[pseudo] = Placement(ticket, source, run.phase or own or session_phase, run.verdict)
         self.split_from.add(request.session)
         return dataclasses.replace(request, session=pseudo)
 
     def rows(self, remaining: list[Session]) -> dict[str, TicketRow]:
         rows: dict[str, TicketRow] = {}
-        for session in remaining:
+        # Newest first, so a time budget that runs out leaves the oldest sessions unread.
+        for session in sorted(remaining, key=lambda s: instant_key(s.last), reverse=True):
             place = self.placed.get(session.session)
             if place:
-                rows.setdefault(place.ticket, TicketRow(place.ticket)).add(session, place.source, place.phase, run=True)
+                row = rows.setdefault(place.ticket, TicketRow(place.ticket))
+                row.add(session, place.source, place.phase, run=True, verdict=place.verdict)
                 continue
             ticket, source, phase = self.locate(session.session)
-            rows.setdefault(ticket, TicketRow(ticket)).add(session, source, phase)
+            verdict = self.session_verdict(session.session) if phase == REVIEW and not is_unattributed(ticket) else None
+            rows.setdefault(ticket, TicketRow(ticket)).add(session, source, phase, verdict=verdict)
         # A session whose every request was split out still is a session of its ticket (totals match --sessions).
         for gone in sorted(self.split_from - {s.session for s in remaining}):
             ticket = self.locate(gone)[0]
@@ -980,15 +1198,27 @@ class _Placer:
         return rows
 
 
-def build_report(capture: Capture, project_dir: Path | None, board: dict[str, str] | None) -> TicketReport:
-    placer = _Placer(capture, project_dir)
+def build_report(
+    capture: Capture,
+    project_dir: Path | None,
+    board: dict[str, str] | None,
+    *,
+    budget_seconds: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> TicketReport:
+    """One row per ticket. `budget_seconds` bounds the transcript reading: once it has passed, the sessions not yet
+    read go into an `(unattributed: not scanned)` row (the totals still add up) and the report says how far it got."""
+    placer = _Placer(capture, project_dir, budget_seconds, clock)
     # Subagent requests share the launching session's id. A request whose run can be read from a
     # subagent transcript (native step: by agent id; api_request: by `request_id`) and has a ticket of
     # its own, or sits in an attributed session, becomes a pseudo-session per run; the rest stays put.
-    event_prompts = {(r.session, r.prompt) for r in capture.requests if r.loop}
-    steps = [st for st in capture.steps if (st.session, st.prompt) not in event_prompts]
+    prompts = event_prompts(capture)
+    steps = [st for st in capture.steps if (st.session, st.prompt) not in prompts]
     sub_sessions = {r.session for r in [*capture.requests, *steps] if r.sub}
-    placer.runs, placer.by_request = read_subagent_runs(project_dir, sub_sessions)
+    unread_runs: set[tuple[str, str]] = set()
+    placer.runs, placer.by_request = read_subagent_runs(
+        project_dir, sub_sessions, lambda: placer.expired(SUBAGENT_BUDGET_SHARE), unread_runs
+    )
     merge_spawns(placer.runs, capture.spawns, sub_sessions)
     placer.real_sessions = {r.session for r in [*capture.requests, *steps]}
     routed = dataclasses.replace(
@@ -999,7 +1229,17 @@ def build_report(capture: Capture, project_dir: Path | None, board: dict[str, st
         if not is_unattributed(ticket) and board is not None:
             row.status = board.get(ticket, UNKNOWN_STATUS)
     ordered = sorted(rows.values(), key=lambda r: ticket_sort_key(r.ticket))
-    return TicketReport(ordered, no_transcripts=project_dir is None)
+    for row in ordered:
+        row.review_rounds.sort(key=lambda r: r.start)
+    return TicketReport(
+        ordered,
+        no_transcripts=project_dir is None,
+        scanned=len(placer.evidence),
+        not_scanned=len(placer.skipped),
+        runs_skipped=len(unread_runs),
+        unreadable=capture.unreadable,
+        symlinked=count_links(project_dir),
+    )
 
 
 # --- formatting --------------------------------------------------------------------
@@ -1015,18 +1255,26 @@ HEADER = [
     "build",
     "review",
     "fix",
+    "rounds",
+    "findings",
     "wall",
     "active",
     "source",
     "models",
     "effort",
 ]
+# Left-aligned columns besides the first: the text ones. `active` is a duration like `wall`, so it is right-aligned.
+TEXT_COLUMNS = tuple(HEADER.index(name) for name in ("status", "findings", "source", "models", "effort"))
 LEGEND = [
     "  build / review / fix = cost/requests of the ticket's sessions by phase, from the first prompt (a review or",
     "  fix-the-findings prompt; else build; not split for (unattributed), so the phase totals leave it out);",
     "  a subagent run (Agent tool) is split out of its launching session when its dispatch description or",
     "  prompt, or a task/<id>- branch on its transcript, names a ticket; reviewer subagents and fix/r<N> branches",
     "  put it in review / fix, else the session's phase;",
+    "  rounds = review rounds: the ticket's review-phase sessions plus review-phase runs (as in review above; parallel",
+    "  reviewers of one round each count, so it can overstate; fix rounds are not counted); findings = majors/minors",
+    "  of each round, oldest first, read from the final message's closed-form line `Verdict: MAJORS <n>, MINORS <m>`;",
+    "  ? = no such line or any other wording (never read as clean), `<n>/?` = a line with no minors count;",
     "  sessions = sdk executor sessions attributed to the ticket (a session whose requests all went to runs stays counted, with 0 requests);",
     "  runs = subagent runs attributed to it (parallel runs overlap in wall); $x+ = some requests have no cost, so the",
     "  cost is a lower bound; wall = summed first-to-last request time per session, idle gaps included (a",
@@ -1069,6 +1317,22 @@ def _phase(row: TicketRow, phase: str) -> str:
     return f"{_money(requests, row.phase_uncosted[phase], row.phase_cost.get(phase, 0.0))}/{requests:,}"
 
 
+def _findings(row: TicketRow) -> str:
+    """Majors/minors of each round, oldest first; `?` for an unknown one, `+N` past MAX_FINDINGS_SHOWN."""
+    if not row.review_rounds:  # an (unattributed) row never has rounds
+        return NONE
+    shown = [
+        "?" if r.verdict is None else f"{r.verdict[0]}/{'?' if r.verdict[1] is None else r.verdict[1]}"
+        for r in row.review_rounds[:MAX_FINDINGS_SHOWN]
+    ]
+    more = row.rounds - MAX_FINDINGS_SHOWN
+    return " ".join(shown) + (f" +{more}" if more > 0 else "")
+
+
+def _rounds(row: TicketRow) -> str:
+    return NONE if is_unattributed(row.ticket) else f"{row.rounds:,}"
+
+
 def _row(row: TicketRow) -> list[str]:
     return [
         row.ticket if is_unattributed(row.ticket) else f"#{row.ticket}",
@@ -1079,6 +1343,8 @@ def _row(row: TicketRow) -> list[str]:
         f"{row.iterations:,}",
         _cost(row),
         *(_phase(row, phase) for phase in PHASES),
+        _rounds(row),
+        _findings(row),
         _duration(row.wall_seconds),
         _duration(row.active_seconds),
         ",".join(sorted(row.sources)) or NONE,
@@ -1099,12 +1365,15 @@ def _total_row(rows: list[TicketRow]) -> list[str]:
         total.wall_seconds += r.wall_seconds
         total.active_seconds += r.active_seconds
         if not is_unattributed(r.ticket):
+            total.review_rounds += r.review_rounds
             for phase, cost in r.phase_cost.items():
                 total.phase_cost[phase] += cost
             total.phase_requests.update(r.phase_requests)
             total.phase_uncosted.update(r.phase_uncosted)
     out = _row(total)
-    out[0], out[1], out[12], out[13], out[14] = "total", NONE, NONE, "", ""
+    col = HEADER.index
+    out[0], out[1], out[col("findings")] = "total", NONE, NONE  # not a blank: split() readers keep their columns
+    out[col("source")], out[col("models")], out[col("effort")] = NONE, "", ""
     out[2] = f"{total.sessions:,}"
     return out
 
@@ -1132,12 +1401,12 @@ def _legend(window: str) -> list[str]:
 def format_report(report: TicketReport, limit: int | None = None, window: str = "", undated: int = 0) -> str:
     rows = report.rows
     if not rows:
-        return "No model requests found."
+        return with_unreadable("No model requests found.", report.unreadable, 0, report.symlinked)
     cap = limit or DEFAULT_TICKET_LIMIT
     attributed = [r for r in rows if not is_unattributed(r.ticket)]
     shown = attributed[-cap:]
     shown += [r for r in rows if is_unattributed(r.ticket)]
-    table = format_table(HEADER, [*(_row(r) for r in shown), _total_row(rows)], left=1, text=(1, 11, 12, 13))
+    table = format_table(HEADER, [*(_row(r) for r in shown), _total_row(rows)], left=1, text=TEXT_COLUMNS)
     table.insert(len(table) - 1, "  " + "-" * (len(table[0]) - 2))
     hidden = len(attributed) - cap
     older = (
@@ -1146,6 +1415,18 @@ def format_report(report: TicketReport, limit: int | None = None, window: str = 
     covers = f"total covers every session in the window ({window})" if window else "total covers every session"
     blocks = [[f"Per-ticket summary (one row per ticket, by ticket id{older}; {covers})", *table, *_legend(window)]]
     notes = []
+    if report.not_scanned:
+        total = report.scanned + report.not_scanned
+        notes.append(
+            f"  scan stopped at its time budget: {report.scanned:,} of {total:,} sessions read, "
+            f"{report.not_scanned:,} not read (newest read first; they are in the '{UNATTRIBUTED_NOT_SCANNED}' row); "
+            "raise --scan-seconds to read more"
+        )
+    if report.runs_skipped:
+        notes.append(
+            f"  {plural(report.runs_skipped, 'subagent transcript')} not read (scan time budget): "
+            "their cost stays in the launching session's row; raise --scan-seconds to read more"
+        )
     if report.uncosted:
         notes.append(f"  {plural(report.uncosted, 'request')} without cost (left out of cost)")
     if undated:
@@ -1155,6 +1436,7 @@ def format_report(report: TicketReport, limit: int | None = None, window: str = 
         )
     if report.no_transcripts:
         notes.append("  no transcript directory for this project: every session is unattributed")
+    notes += unreadable_notes(report.unreadable, 0, report.symlinked)
     if notes:
         blocks.append(["Notes", *notes])
     return "\n\n".join("\n".join(block) for block in blocks)

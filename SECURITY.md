@@ -33,7 +33,8 @@ functions are named here instead.
 - `process.run` starts only: `git rev-parse --path-format=absolute --git-common-dir` (to find the main
   checkout), the Python probe (`python3`, `python`, `py -3`, each with `--version`), the bundled appender
   `scripts/mod_capture_append.py`, `tail -c <bytes> -- <transcript>` (below), `git -c core.fsmonitor=false
-  ls-files -z -- :(literal,icase)alert-calibration.json` (below) and, from the `/observer` pane, the bundled report
+  ls-files -z -- :(literal,icase)alert-calibration.json` and `git config --type=bool core.ignorecase` (below), the bundled
+  `scripts/spend_budget.py --capture <capture> status` (below) and, from the `/observer` pane, the bundled report
   scripts.
 - It reads your session transcripts during a session, which hold prompt text and tool output. After a model
   step it runs `tail -c <bytes> -- <path>` on the main transcript and, for a subagent, on
@@ -47,14 +48,23 @@ functions are named here instead.
   reading it, the mod runs the `git ls-files` command above in that directory (3 second timeout, once, only when
   such a file is there; the repository's `core.fsmonitor` is switched off so git starts no program from its
   config). If git lists the file, it is tracked by a repository (a clone could ship one) and is ignored: the
-  defaults apply. Git missing, failing or not a repository counts as not tracked.
+  defaults apply. The match ignores letter case (`icase`) unless the repository says `core.ignorecase` is
+  false (or leaves it unset, which git reads as false): on a case-sensitive repository a differently cased name is
+  another file. Git missing, failing or not a repository counts as not tracked; a git that runs past the timeout, and a
+  repository git refuses as owned by another user ("dubious ownership"), count as tracked, so the defaults apply.
+- At session start, only while the cache line is on, it runs `scripts/spend_budget.py --capture <capture> status`
+  once in the background (5 second timeout). The script reads `spend-budget.json` from the capture's directory: only a
+  regular file (not a link) of at most 64 KiB that `git ls-files` does not list (a clone could ship one). When a budget
+  is set, it reads the capture and its rotated copies for the `cost_usd` of `api_request` records and prints one JSON
+  line: the window's start and end and the spend in micro-dollars. With no budget it prints nothing. The mod keeps
+  only those numbers and adds the session's cost readings to them.
 - It keeps counts and labels in the engine's `$.state` and in the machine-wide `$.store`: per session a
   tally of each subagent (token and time sums, a cost sum, an allowlisted type class and model class, the
   `sub<N>` labels, fired marks), keyed by the session id and the agent id; an index of the last 20 session
   ids (older entries are deleted with `store.delete`); a capture health note keyed by the capture path; and
   the ids of the sessions announced per capture path. No prompt, description or tool text is in them.
-- It shows the cache line with `ui.status` (the labels `main` and `sub<N>`, cache states and numbers, no id,
-  path or model name) and, when a subagent passes its alert limit, one `ui.log` line such as
+- It shows the cache line with `ui.status` (the labels `main` and `sub<N>`, cache states and numbers, and with a
+  budget set the budget segment, a percent and dollar figures; no id, path or model name) and, when a subagent passes its alert limit, one `ui.log` line such as
   `sub1 (Explore, opus) has used ... tokens`: the label, the allowlisted type and model class, counts,
   durations and a dollar figure. Both are shown by Claude Code to you; the plugin does not send them elsewhere.
 - It writes, through the appender: the capture `logs/agent-telemetry.mod.jsonl` in the project's main
@@ -76,11 +86,14 @@ functions are named here instead.
   `claude --version`, `git` and the Python probe, and writes a scrubbed excerpt to a private 0600 file (in a
   new 0700 directory under your temporary directory, or the `--out` path you give; it never overwrites).
 - `agent_telemetry.py report --digest` writes `agent-digest.md` next to the capture (and excludes it from git);
-  `scripts/quota_readings.py add` appends to `~/.claude/observer/quota-readings.jsonl`; `scrub_capture.py` and
-  `split_capture.py` rewrite or split captures you name; `agent_alert_calibration.py --write` creates
+  `scripts/quota_readings.py add` appends to `~/.claude/observer/quota-readings.jsonl`; `scrub_capture.py`
+  rewrites captures you name; `agent_alert_calibration.py --write` creates
   `alert-calibration.json` next to the capture (0600, the two limits you agreed and counts from the capture's
   subagent records; it adds the file to `.git/info/exclude`, and it refuses to write when the file is a link or
   is tracked by git).
+- `scripts/spend_budget.py set` creates `spend-budget.json` next to the capture (0600, the amount and window you
+  gave; it adds the file to `.git/info/exclude` and refuses to write when the file is a link or is tracked by git);
+  `clear` removes it.
 
 ## What the plugin never does
 
@@ -96,6 +109,9 @@ functions are named here instead.
   "Privacy" in [README.md](README.md).
 - Text you ask Claude about through the `usage-reflection` and `doctor` skills enters your Claude session and
   so reaches the model like any other session text.
+- Names the views print (skills, agents, tools, sessions) pass a cleaner that drops invisible code points. Unassigned
+  code points (Unicode category Cn) are kept on purpose, so the Python and the TypeScript cleaner agree across Unicode
+  versions; a terminal that draws an unassigned code point as blank can still hide a character in a name.
 
 ## Local-only
 

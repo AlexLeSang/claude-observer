@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
 from agent_context_fill import agent_of
 from agent_iteration_report import NATIVE_TOKEN_KEYS, loop_type
-from safe_name import agent_label
+from safe_name import agent_label, model_label
 
 if TYPE_CHECKING:
     from agent_telemetry import ProjectFilter
@@ -43,19 +43,22 @@ Totals = dict[tuple[str, str], dict[str, int]]
 
 
 def _add(totals: Totals, agent: str, model: object, tokens: list[float | None]) -> None:
-    row = totals[(agent, "?" if model is None else str(model))]
+    row = totals[(agent, model_label("?" if model is None else str(model)))]
     for kind, value in zip(TOKEN_TYPES, tokens, strict=True):
         row[kind] += int(value or 0)
 
 
-def aggregate_requests(capture: Path, project_filter: ProjectFilter | None = None) -> Totals:
+def aggregate_requests(
+    capture: Path, project_filter: ProjectFilter | None = None, skipped: tr.Skipped | None = None
+) -> Totals:
     """Sum token counts per (agent, model), keyed by token type, from the
     capture's `api_request` events and native `step` records. A (session, prompt)
-    with a loop `api_request` event is not also counted from its steps."""
+    with a loop `api_request` event is not also counted from its steps. A line that is not a JSON
+    object is counted in `skipped.lines`, when given."""
     totals: Totals = defaultdict(lambda: defaultdict(int))
     steps: list[dict[str, Any]] = []
     event_prompts: set[tuple[str, str]] = set()
-    for record in tr.capture_records(capture):
+    for record in tr.capture_records(capture, skipped):
         if record.get("kind") == "step":
             if project_filter is None or project_filter.keep({"session.id": record.get("session")}):
                 steps.append(record)

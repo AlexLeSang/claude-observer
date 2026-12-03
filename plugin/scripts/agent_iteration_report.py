@@ -44,9 +44,9 @@ from typing import TYPE_CHECKING, Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
 import transcript_iterator as ti
-from agent_context_fill import agent_of, text_of
-from agent_usage_report import UNATTRIBUTED, parse_timestamp, ticket_of_dispatch
-from safe_name import clean_name, subagent_label
+from agent_context_fill import agent_of, label_of, text_of
+from agent_usage_report import UNATTRIBUTED, instant_key, parse_timestamp, ticket_of_dispatch
+from safe_name import clean_name, model_label, subagent_label
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
@@ -99,6 +99,7 @@ HOOK_PROMPT_NOTE = (
     "records no hook type, and a built-in is not in plugin_set)."
 )
 PROMPT_PREFIX = 8
+SPLIT_TITLE = "Side requests by kind, session and model"
 
 
 # --- loading ---------------------------------------------------------------------
@@ -145,6 +146,7 @@ class Capture:
     native_calls: list[Call] = dataclasses.field(default_factory=list)
     otel_calls: list[Call] = dataclasses.field(default_factory=list)
     you_should_know: set[str] = dataclasses.field(default_factory=set)  # sessions whose plugin_set names the plugin
+    unreadable: int = 0  # capture lines that were not JSON objects
 
 
 def names_you_should_know(record: dict[str, Any]) -> bool:
@@ -182,8 +184,8 @@ def _native_step(record: dict[str, Any]) -> Request:
     usage = usage if isinstance(usage, dict) else {}
     agent = agent_of(record.get("agent"))
     return Request(
-        session=text_of(record.get("session")),
-        prompt=text_of(record.get("prompt")),
+        session=text_of(record.get("session"), cut=False),
+        prompt=text_of(record.get("prompt"), cut=False),
         model=text_of(record.get("model")),
         tokens=tuple(tr.as_number(usage.get(key)) or 0.0 for key in NATIVE_TOKEN_KEYS),
         cost=None,
@@ -199,8 +201,8 @@ def _native_call(record: dict[str, Any], order: int) -> Call:
     error = record.get("error") is True
     agent = agent_of(record.get("agent"))
     return Call(
-        session=text_of(record.get("session")),
-        prompt=text_of(record.get("prompt")),
+        session=text_of(record.get("session"), cut=False),
+        prompt=text_of(record.get("prompt"), cut=False),
         agent=agent,
         tool=text_of(record.get("tool")),
         tool_use_id=tr.as_str(record.get("tool_use_id")),
@@ -216,8 +218,8 @@ def _api_request(attrs: dict[str, Any]) -> Request:
     source = text_of(attrs.get("query_source"), NO_SOURCE)
     cost = tr.as_cost(attrs.get("cost_usd"))
     return Request(
-        session=text_of(attrs.get("session.id")),
-        prompt=text_of(attrs.get("prompt.id")),
+        session=text_of(attrs.get("session.id"), cut=False),
+        prompt=text_of(attrs.get("prompt.id"), cut=False),
         model=text_of(attrs.get("model")),
         tokens=tuple(tr.as_number(attrs.get(key)) or 0.0 for key in tr.API_TOKEN_KEYS),
         cost=cost,
@@ -231,13 +233,13 @@ def _api_request(attrs: dict[str, Any]) -> Request:
 
 def _tool_result(attrs: dict[str, Any], order: int) -> Call:
     return Call(
-        session=text_of(attrs.get("session.id")),
-        prompt=text_of(attrs.get("prompt.id")),
+        session=text_of(attrs.get("session.id"), cut=False),
+        prompt=text_of(attrs.get("prompt.id"), cut=False),
         agent=None,
         tool=text_of(attrs.get("tool_name")),
         tool_use_id=tr.as_str(attrs.get("tool_use_id")),
         success=str(attrs.get("success")).lower() == "true",
-        error_type=tr.as_str(attrs.get("error_type")),
+        error_type=label_of(attrs.get("error_type")),
         input_size=tr.as_number(attrs.get("tool_input_size_bytes")),
         timestamp=text_of(attrs.get("event.timestamp"), ""),
         order=order,
@@ -270,7 +272,7 @@ def _load_plugin_record(out: Capture, record: dict[str, Any], project_filter: Pr
         and names_you_should_know(record)
         and (project_filter is None or project_filter.keep({"session.id": session}))
     ):
-        out.you_should_know.add(text_of(session))
+        out.you_should_know.add(text_of(session, cut=False))
 
 
 def _load_api_request(out: Capture, attrs: dict[str, Any]) -> None:
@@ -320,7 +322,8 @@ def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> 
     pass `project_filter`; native records are filtered by their session."""
     out = Capture()
     order = 0
-    for record in tr.capture_records(capture):
+    skipped = tr.Skipped()
+    for record in tr.capture_records(capture, skipped):
         kind = record.get("kind")
         if kind in (PLUGIN_SET, PLUGIN_REGISTER):
             _load_plugin_record(out, record, project_filter)
@@ -328,6 +331,7 @@ def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> 
             order = _load_native(out, record, kind, order, project_filter)
         else:
             order = _load_events(out, record, order, project_filter)
+    out.unreadable = skipped.lines
     return out
 
 
@@ -355,7 +359,7 @@ def _pair_steps(capture: Capture) -> dict[int, Request]:
 def filter_window(capture: Capture, since: datetime | None, until: datetime | None) -> tuple[Capture, int]:
     """The capture cut to records stamped within `since`..`until`, with the
     same rules as `agent_session_report.filter_window`: both bounds inclusive, a naive
-    timestamp is local time, and a record whose timestamp is missing or unparseable cannot be
+    timestamp is UTC, and a record whose timestamp is missing or unparseable cannot be
     compared, so it is kept and counted in the second return value. Steps, requests and tool
     calls are all cut; subagent sources carry no time and stay.
 
@@ -424,7 +428,7 @@ def _digest(tool_input: object) -> str:
 
 def _index_subagent(index: TranscriptIndex, context: ti.TranscriptContext) -> str:
     """Record a subagent transcript's request ids, ticket label and type; its agent id."""
-    agent_id = context.transcript_path.stem.removeprefix("agent-")
+    agent_id = text_of(context.transcript_path.stem.removeprefix("agent-"), cut=False)
     ticket = ticket_of_dispatch(context)
     if ticket != UNATTRIBUTED:
         index.ticket_of_agent[agent_id] = f"#{ticket}"
@@ -439,9 +443,13 @@ def _index_subagent(index: TranscriptIndex, context: ti.TranscriptContext) -> st
 
 
 def _index_tool_uses(
-    index: TranscriptIndex, context: ti.TranscriptContext, agent_id: str | None, digest_inputs: bool
+    index: TranscriptIndex,
+    context: ti.TranscriptContext,
+    agent_id: str | None,
+    digest_inputs: bool,
+    skipped: tr.Skipped | None = None,
 ) -> None:
-    for event in ti.iter_events(context):
+    for event in ti.iter_events(context, skipped):
         if not isinstance(event, ti.ToolUseEvent):
             continue
         if agent_id is not None:
@@ -450,12 +458,18 @@ def _index_tool_uses(
             index.input_of_use[event.tool_use_id] = _digest(event.tool_input)
 
 
-def read_transcripts(dirs: Iterable[Path], subagent_sessions: set[str], failure_sessions: set[str]) -> TranscriptIndex:
+def read_transcripts(
+    dirs: Iterable[Path],
+    subagent_sessions: set[str],
+    failure_sessions: set[str],
+    skipped: tr.Skipped | None = None,
+) -> TranscriptIndex:
     """Subagent transcripts of `subagent_sessions` (request and tool-use ids,
-    ticket labels) and every transcript of `failure_sessions` (input digests)."""
+    ticket labels) and every transcript of `failure_sessions` (input digests). The unreadable lines of each file
+    read go into `skipped`, counted once (by the tool-use pass; the id pass reads the same file)."""
     index = TranscriptIndex()
     for directory in dirs:
-        for context in ti.discover_transcripts(directory):
+        for context in ti.discover_transcripts(directory, skipped=skipped):
             session = context.session_id
             agent_id = None
             if context.kind == "subagent":
@@ -464,7 +478,7 @@ def read_transcripts(dirs: Iterable[Path], subagent_sessions: set[str], failure_
                 agent_id = _index_subagent(index, context)
             elif session not in failure_sessions:
                 continue
-            _index_tool_uses(index, context, agent_id, session in failure_sessions)
+            _index_tool_uses(index, context, agent_id, session in failure_sessions, skipped)
     return index
 
 
@@ -518,7 +532,7 @@ class Run:
             use.costed += 1
         if request.skill:
             self.skills[request.skill] += 1
-        self.last_seen = max(self.last_seen, request.timestamp)
+        self.last_seen = max(self.last_seen, request.timestamp, key=instant_key)
 
     def add_call(self, call: Call) -> None:
         self.tool_calls += 1
@@ -555,6 +569,10 @@ class IterationReport:
     unmatched_requests: int = 0
     unattributed_calls: int = 0
     subagent_sources: dict[str, str] = dataclasses.field(default_factory=dict)
+    unreadable: int = 0  # capture lines that were not JSON objects
+    unreadable_transcripts: int = 0  # transcript lines that were not JSON objects
+    symlinked_transcripts: int = 0  # transcripts left out because they are symbolic links
+    side_split: dict[tuple[str, str, str], SideStats] = dataclasses.field(default_factory=dict)  # kind, session, model
 
 
 def _signature(call: Call, index: TranscriptIndex) -> tuple[str, str, object]:
@@ -566,7 +584,7 @@ def _signature(call: Call, index: TranscriptIndex) -> tuple[str, str, object]:
 
 def _repeats(run: Run, index: TranscriptIndex) -> list[Repeat]:
     by_signature: dict[tuple[str, str, object], list[Call]] = defaultdict(list)
-    for call in sorted(run.calls, key=lambda c: (c.timestamp, c.order)):
+    for call in sorted(run.calls, key=lambda c: (instant_key(c.timestamp), c.order)):
         by_signature[_signature(call, index)].append(call)
     out = []
     for (basis, tool, _), calls in by_signature.items():
@@ -613,22 +631,24 @@ class _Runs:
 
 def _split_requests(
     capture: Capture, native_prompts: set[tuple[str, str]]
-) -> tuple[dict[str, SideStats], list[Request]]:
-    """Side requests summed by source, and the loop requests no native step mirrors."""
+) -> tuple[dict[str, SideStats], dict[tuple[str, str, str], SideStats], list[Request]]:
+    """Side requests summed by source, the same requests summed by (source, whole session id, model), and
+    the loop requests no native step mirrors."""
     side: dict[str, SideStats] = defaultdict(SideStats)
+    split: dict[tuple[str, str, str], SideStats] = defaultdict(SideStats)
     otel_loop: list[Request] = []
     for request in capture.requests:
         if request.agent_type is None:
             side_key = request.source
             if side_key == HOOK_PROMPT:
                 side_key = HOOK_KEY + hook_prompt_label(request.session, capture.you_should_know)
-            stats = side[side_key]
-            stats.requests += 1
-            stats.tokens += sum(request.tokens)
-            stats.cost += request.cost or 0.0
+            for stats in (side[side_key], split[(request.source, request.session, request.model)]):
+                stats.requests += 1
+                stats.tokens += sum(request.tokens)
+                stats.cost += request.cost or 0.0
         elif (request.session, request.prompt) not in native_prompts:
             otel_loop.append(request)  # else mirrored by a native step: counted through that step
-    return side, otel_loop
+    return side, split, otel_loop
 
 
 def _add_native_steps(runs: _Runs, capture: Capture, pairs: dict[int, Request]) -> None:
@@ -708,13 +728,14 @@ def _assign_tasks(run_list: list[Run], index: TranscriptIndex) -> None:
 def build_report(capture: Capture, project_dir: Path | None) -> IterationReport:
     native_prompts = {(step.session, step.prompt) for step in capture.steps}
     pairs = _pair_steps(capture)
-    side, otel_loop = _split_requests(capture, native_prompts)
+    side, side_split, otel_loop = _split_requests(capture, native_prompts)
     otel_calls = [c for c in capture.otel_calls if (c.session, c.prompt) not in native_prompts]
 
     subagent_sessions = {r.session for r in otel_loop if r.agent_type != MAIN}
     subagent_sessions |= {s.session for s in capture.steps if s.agent is not None}
     failure_sessions = {c.session for c in [*capture.native_calls, *otel_calls] if not c.success}
-    index = read_transcripts(tr.transcript_dirs(project_dir), subagent_sessions, failure_sessions)
+    skipped = tr.Skipped()
+    index = read_transcripts(tr.transcript_dirs(project_dir), subagent_sessions, failure_sessions, skipped)
 
     runs = _Runs()
     _add_native_steps(runs, capture, pairs)
@@ -737,6 +758,10 @@ def build_report(capture: Capture, project_dir: Path | None) -> IterationReport:
         unmatched_requests=unmatched,
         unattributed_calls=unattributed,
         subagent_sources=capture.subagent_sources,
+        unreadable=capture.unreadable,
+        unreadable_transcripts=skipped.lines,
+        symlinked_transcripts=skipped.links,
+        side_split=dict(side_split),
     )
 
 
@@ -751,14 +776,33 @@ def plural(count: int, word: str) -> str:
     return f"{count:,} {word}{'' if count == 1 else 's'}"
 
 
-def unreadable_note(count: int) -> str:
-    """The report note for capture lines that were not JSON objects."""
-    return f"{plural(count, 'unreadable line')} in the capture (a torn write or a corrupt line) left out"
+def unreadable_note(count: int, source: str = "capture") -> str:
+    """The report note for lines of the `source` (the capture, or the transcripts) that were not JSON objects."""
+    return f"{plural(count, 'unreadable line')} in the {source} (a torn write or a corrupt line) left out"
 
 
-def with_unreadable(text: str, count: int) -> str:
-    """`text` (an empty-report message) followed by the unreadable-lines note, when there are any."""
-    return f"{text}\n\nNotes\n  {unreadable_note(count)}" if count else text
+def links_note(count: int) -> str:
+    """The report note for transcripts left out because they are symbolic links (a link is never followed)."""
+    return f"{plural(count, 'symlinked transcript')} left out (a symbolic link is never followed)"
+
+
+def unreadable_notes(capture: int = 0, transcripts: int = 0, links: int = 0) -> list[str]:
+    """The indented `Notes` lines for the capture's and the transcripts' unreadable lines and the symlinked
+    transcripts left out; none for a zero count."""
+    notes = []
+    if capture:
+        notes.append(f"  {unreadable_note(capture)}")
+    if transcripts:
+        notes.append(f"  {unreadable_note(transcripts, 'transcripts')}")
+    if links:
+        notes.append(f"  {links_note(links)}")
+    return notes
+
+
+def with_unreadable(text: str, count: int, transcripts: int = 0, links: int = 0) -> str:
+    """`text` (an empty-report message) followed by the unreadable-lines notes, when there are any."""
+    notes = unreadable_notes(count, transcripts, links)
+    return "\n\n".join([text, "\n".join(["Notes", *notes])]) if notes else text
 
 
 def format_table(header: list[str], rows: list[list[str]], left: int = 1, text: tuple[int, ...] = ()) -> list[str]:
@@ -775,7 +819,19 @@ def format_table(header: list[str], rows: list[list[str]], left: int = 1, text: 
     return out
 
 
-def _group_rows(runs: list[Run], label: Callable[[Run], str], order: list[str] | None = None) -> list[list[str]]:
+NO_FLAG = "-"  # the flagged cell of the main loop in the agent type table: its runs are whole prompts, see the legend
+
+
+def _group_rows(
+    runs: list[Run],
+    label: Callable[[Run], str],
+    order: list[str] | None = None,
+    *,
+    dash_main: bool = False,
+    shown_as: Callable[[str], str] | None = None,
+) -> list[list[str]]:
+    """One row per distinct `label(run)`; `shown_as` turns a group's key into its first cell (the cell may be
+    cut, the group is not: two keys that print alike stay two rows)."""
     groups: dict[str, list[Run]] = defaultdict(list)
     for run in runs:
         groups[label(run)].append(run)
@@ -789,7 +845,7 @@ def _group_rows(runs: list[Run], label: Callable[[Run], str], order: list[str] |
         cost = sum(r.cost for r in members)
         rows.append(
             [
-                key,
+                shown_as(key) if shown_as else key,
                 f"{len(members):,}",
                 f"{iterations:,}",
                 f"{min(counts):,}",
@@ -798,7 +854,7 @@ def _group_rows(runs: list[Run], label: Callable[[Run], str], order: list[str] |
                 f"{sum(r.tool_calls for r in members) / iterations:.1f}",
                 as_int(sum(r.tokens for r in members) / iterations),
                 f"${cost / costed:.4f}" if costed else "-",
-                f"{sum(r.flagged for r in members):,}",
+                NO_FLAG if dash_main and key == MAIN else f"{sum(r.flagged for r in members):,}",
             ]
         )
     return rows
@@ -808,11 +864,13 @@ GROUP_COLUMNS = ["runs", "iters", "min", "median", "max", "tools/iter", "tokens/
 
 
 def session_lines(runs: list[Run], limit: int) -> tuple[list[str], int]:
+    """The `limit` most recent sessions, whole ids (a caller prints `tr.session_label`, an 8-character prefix, but
+    groups by the id: two sessions that share a prefix stay two), and how many sessions there are."""
     latest: dict[str, str] = {}
     for run in runs:
-        key = tr.session_label(run.session)
-        latest[key] = max(latest.get(key, ""), run.last_seen)
-    ordered = sorted(latest, key=lambda s: (latest[s], s), reverse=True)
+        key = run.session
+        latest[key] = max(latest.get(key, ""), run.last_seen, key=instant_key)
+    ordered = sorted(latest, key=lambda s: (instant_key(latest[s]), s), reverse=True)
     return ordered[:limit], len(ordered)
 
 
@@ -823,7 +881,7 @@ def _busiest(runs: list[Run], limit: int) -> list[str]:
             tr.session_label(run.session),
             run.prompt[:PROMPT_PREFIX],
             run.agent_type,
-            run.agent_id,
+            text_of(run.agent_id),
             run.model,
             f"{run.iterations:,}",
             f"{run.tool_calls:,}",
@@ -867,7 +925,7 @@ def _repeats_block(repeats: list[Repeat], limit: int) -> list[str]:
         [
             tr.session_label(r.run.session),
             r.run.agent_type,
-            r.run.agent_id,
+            text_of(r.run.agent_id),
             r.tool,
             f"{r.failures:,}",
             r.error,
@@ -908,9 +966,74 @@ def _side_block(side: dict[str, SideStats], loop_cost: float) -> list[str]:
     return lines
 
 
+def _split_order(split: dict[tuple[str, str, str], SideStats]) -> list[tuple[tuple[str, str, str], SideStats]]:
+    """The side split, costliest first (kind, session and model break ties)."""
+    return sorted(split.items(), key=lambda item: (-item[1].cost, item[0]))
+
+
+def _share(cost: float, total: float) -> float | None:
+    """`cost` as a fraction of the side cost `total`; None when there is no side cost to share."""
+    return None if total <= 0 else cost / total
+
+
+def _split_block(split: dict[tuple[str, str, str], SideStats], limit: int) -> list[str]:
+    """Side requests by kind (the capture's `query_source`) x session x model: count, cost, share of side cost."""
+    total = sum(s.cost for s in split.values())
+    ordered = _split_order(split)
+    rows = []
+    for (kind, session, model), s in ordered[:limit]:
+        share = _share(s.cost, total)
+        rows.append(
+            [
+                text_of(kind),
+                tr.session_label(session),
+                model_label(model),
+                f"{s.requests:,}",
+                f"${s.cost:.2f}",
+                "-" if share is None else f"{share * 100:.1f}%",
+            ]
+        )
+    lines = [
+        f"{SPLIT_TITLE} (by cost)",
+        *format_table(["kind", "session", "model", "requests", "cost", "of side cost"], rows, left=3),
+    ]
+    if len(ordered) > limit:
+        lines.append(f"  ... {len(ordered) - limit:,} more (raise --limit)")
+    lines.append("  of side cost = share of the cost of all side requests; kinds are the capture's query_source.")
+    return lines
+
+
+def report_json(report: IterationReport) -> dict[str, Any]:
+    """The side split as one JSON-ready document, every row (no `--limit`); a session id is kept whole (a huge one is a prefix and a digest)."""
+    total = sum(s.cost for s in report.side_split.values())
+    rows = []
+    for (kind, session, model), s in _split_order(report.side_split):
+        share = _share(s.cost, total)
+        rows.append(
+            {
+                "kind": kind,
+                "session": text_of(session, cut=False),
+                "model": model,
+                "requests": s.requests,
+                "tokens": round(s.tokens),
+                "cost": round(s.cost, 6),
+                "share": None if share is None else round(share, 4),
+            }
+        )
+    return {
+        "view": "iterations",
+        "side_cost": round(total, 6),
+        "side_requests": sum(s.requests for s in report.side_split.values()),
+        "side_by_kind_session_model": rows,
+        "unreadable_lines": report.unreadable,
+    }
+
+
 def format_report(report: IterationReport, limit: int | None = None) -> str:
     if not report.has_requests:
-        return "No model requests found."
+        return with_unreadable(
+            "No model requests found.", report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts
+        )
     runs = report.runs
     iterations = sum(r.iterations for r in runs)
     blocks: list[list[str]] = [
@@ -929,15 +1052,17 @@ def format_report(report: IterationReport, limit: int | None = None) -> str:
     if runs:
         session_limit = limit or DEFAULT_SESSION_LIMIT
         shown, total = session_lines(runs, session_limit)
-        session_rows = _group_rows(runs, lambda r: tr.session_label(r.session), order=shown)
+        session_rows = _group_rows(runs, lambda r: r.session, order=shown, shown_as=tr.session_label)
         older = f"; {total - len(shown):,} older not shown, raise --limit" if total > len(shown) else ""
         blocks += [
             [
                 (
                     f"By agent type (flagged: >= {FLAG_MIN_ITERATIONS} iterations and >= {FLAG_MEDIAN_FACTOR}x "
-                    "the median of its type)"
+                    f"the median of its type; {NO_FLAG} for main, whose runs are whole prompts of very different length)"
                 ),
-                *format_table(["agent type", *GROUP_COLUMNS], _group_rows(runs, lambda r: r.agent_type)),
+                *format_table(
+                    ["agent type", *GROUP_COLUMNS], _group_rows(runs, lambda r: r.agent_type, dash_main=True)
+                ),
             ],
             [
                 "By model (each run's most frequent model)",
@@ -954,6 +1079,8 @@ def format_report(report: IterationReport, limit: int | None = None) -> str:
     else:
         blocks.append(["No loop iterations found."])
     blocks.append(_side_block(report.side, sum(r.cost for r in runs)))
+    if report.side_split:
+        blocks.append(_split_block(report.side_split, limit or DEFAULT_RUN_LIMIT))
     notes = []
     if report.uncosted:
         notes.append(f"  {plural(report.uncosted, 'iteration')} without cost (left out of cost/iter)")
@@ -967,6 +1094,7 @@ def format_report(report: IterationReport, limit: int | None = None) -> str:
             f"  {plural(report.unattributed_calls, 'tool call')} not attributed to a run "
             "(prompt has subagent runs without an agent id, or no run)"
         )
+    notes += unreadable_notes(report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts)
     if notes:
         blocks.append(["Notes", *notes])
     return "\n\n".join("\n".join(block) for block in blocks)

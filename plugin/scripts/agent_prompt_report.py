@@ -18,7 +18,8 @@ that puts `agent_id` on a request) side by side, never the overall figure alone.
 
 Two checks are printed: the partition (owner totals plus untied equal the deduplicated request sum, within float rounding) and
 the measure agreement (that sum against the session's last `measure.cost_usd`, counted within $0.01, never an
-assertion). A prompt is named by the first 8 characters of its session id, its start time and the first 8
+assertion), also with the requests stamped after the last measure taken off (the measure is written before the
+last requests arrive), a reset series read at its peak, and cost before capture named. A prompt is named by the first 8 characters of its session id, its start time and the first 8
 characters of its prompt id (`--json`: the full ids). The view prints no prompt text, subagent description or
 type name, tool text, error text or path.
 
@@ -33,9 +34,12 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 import agent_tool_report as tr
+from agent_context_fill import text_of
+from agent_iteration_report import unreadable_note, with_unreadable
 from agent_usage_report import parse_timestamp
 from safe_name import clean_name
 
@@ -47,6 +51,7 @@ if TYPE_CHECKING:
 
 DEFAULT_LIMIT = 10
 MEASURE_TOLERANCE_USD = 0.01
+CARRIED_COST_USD = 0.05  # a first measure this far above the requests before it: cost the capture never saw
 PARTITION_TOLERANCE_USD = 1e-9  # absolute floor of the partition check; the check is also relative to the sum
 PARTITION_TOLERANCE_REL = 1e-9  # float error grows with the sum: 300 requests of $1e6 each differ by about 1e-8
 NOTIFY_GAP_MS = 2000.0  # a prompt starting this soon after a background subagent finished is likely its notification
@@ -57,6 +62,7 @@ VERSION_RE = re.compile(r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}")
 AGENT_SOURCE_PREFIX = "agent:"
 UNKNOWN = "unknown"
 FLAGGED_SHOWN = 10
+MEASURE_NOT_CHECKED = "not checked: no measure kept"
 
 # Why a request is in a session's untied row.
 NO_ID = "no_id"  # subagent-like, but no agent_id on the request
@@ -139,6 +145,10 @@ class SessionRow:
     tied: float = 0.0
     tied_n: int = 0
     last_measure: float | None = None
+    tail_usd: float = 0.0  # costed requests stamped after the last measure
+    tail_n: int = 0
+    measure_reset: bool = False  # the measure series fell by more than the tolerance
+    carried_usd: float | None = None  # first measure minus the requests before it, when above CARRIED_COST_USD
 
     @property
     def coverage(self) -> float | None:
@@ -197,7 +207,9 @@ def short(value: str) -> str:
 
 
 def full(value: str) -> str:
-    return clean_name(value) or "?"
+    """An id for the JSON view: uncut (bounded by a digest only past 4 name caps), so two ids that share their
+    first 64 characters stay two rows."""
+    return text_of(value, cut=False)
 
 
 def read(source: Path, project_filter: ProjectFilter | None = None) -> Capture:
@@ -205,12 +217,17 @@ def read(source: Path, project_filter: ProjectFilter | None = None) -> Capture:
     out = Capture()
     skipped = tr.Skipped()
     seen: set[tuple[str, str]] = set()
+    held: list[tuple[bool, str, dict[str, Any]]] = []  # filtered native records in file order, see `_native`
     for record in tr.capture_records(source, skipped):
         if "payload" in record:
             for name, attrs in tr.iter_log_events(record.get("payload")):
                 _event(out, seen, name, attrs, record, project_filter)
         else:
-            _native(out, record, project_filter)
+            _native(out, record, project_filter, held)
+    placed = {session for kept, session, _ in held if kept} | set(out.sessions)
+    for _, session, record in held:  # file order, so a tie between measures goes to the one written last
+        if session in placed:  # a labelled record put its session in `placed`
+            _NATIVE_HANDLERS[record["kind"]](out.sessions[session], record)
     out.unparsed = skipped.lines
     return out
 
@@ -261,15 +278,30 @@ def _event(
 _NATIVE_KINDS = ("session_start", "agent_spawn", "measure", "prompt_submit")
 
 
-def _native(out: Capture, record: dict[str, Any], project_filter: ProjectFilter | None) -> None:
+def _native(
+    out: Capture,
+    record: dict[str, Any],
+    project_filter: ProjectFilter | None,
+    held: list[tuple[bool, str, dict[str, Any]]],
+) -> None:
+    """Take a native record, or hold it until the request records have chosen the sessions the filter keeps.
+
+    Native records carry no `project` label, and the transcript directory knows nothing of a worktree or sandbox
+    run, so asking the filter about the session alone dropped every measure of such a session. A record with a
+    label is decided by it; one without is kept when its session kept a request or a
+    labelled record; `read` applies both after the pass, in file order.
+    """
     session = _s(record.get("session"))
     kind = record.get("kind")
     if session is None or kind not in _NATIVE_KINDS:
         return
-    if project_filter is not None and not project_filter.keep({"session.id": session}):
-        return
-    state = out.sessions[session]
-    _NATIVE_HANDLERS[kind](state, record)
+    if project_filter is None:
+        _NATIVE_HANDLERS[kind](out.sessions[session], record)
+    elif record.get("project") is not None:
+        if project_filter.keep({"session.id": session, "project": record["project"]}):
+            held.append((True, session, record))
+    else:
+        held.append((False, session, record))
 
 
 def _native_session_start(state: Session, record: dict[str, Any]) -> None:
@@ -415,6 +447,22 @@ class _SessionBuild:
             return None
         return {"none": NO_SPAWN, "partial": PARTIAL}.get(status, NO_PROMPT)
 
+    def _measure_context(self, requests: list[Request]) -> None:
+        """The requests after the last measure (the tail), and the cost before the first one that the capture missed."""
+        row = self.row
+        dated = [(stamp, cost) for stamp, cost in self.state.measures if stamp is not None]
+        if not dated:
+            return
+        last_stamp = max(stamp for stamp, _ in dated)
+        tail = [r for r in requests if r.stamp is not None and r.stamp > last_stamp]
+        row.tail_n = len(tail)
+        row.tail_usd = sum((r.cost for r in tail), 0.0)
+        first_stamp, first_cost = min(dated, key=lambda m: m[0])
+        before = sum(r.cost for r in requests if r.stamp is not None and r.stamp <= first_stamp)
+        carried = round(first_cost - before, 9)  # float noise must not tip the limit
+        if carried > CARRIED_COST_USD:
+            row.carried_usd = carried
+
     def finish(self, requests: list[Request], *, windowed: bool) -> None:
         state, row = self.state, self.row
         for prompt, spawned_bg in ((p, bg) for p, bg in state.root_spawns if p is not None):
@@ -425,7 +473,8 @@ class _SessionBuild:
             item.start = item.start or self.first_seen.get(prompt)
             item.label = _label(state, prompt, item.start)
         if not windowed and state.measures:
-            row.last_measure = _last_measure(state.measures)
+            row.last_measure, row.measure_reset = _last_measure(state.measures)
+            self._measure_context(requests)
         if not math.isclose(
             sum(r.cost for r in requests),
             row.owner + row.untied,
@@ -464,10 +513,18 @@ def build(capture: Capture, since: datetime | None = None, until: datetime | Non
     )
 
 
-def _last_measure(measures: list[tuple[datetime | None, float]]) -> float:
-    """The cost of the latest measure; among equal or undated stamps the one written last."""
+def _last_measure(measures: list[tuple[datetime | None, float]]) -> tuple[float, bool]:
+    """(the session's measure cost, whether the series reset).
+
+    "Last" is the latest stamp; among equal or undated stamps the one written last. The cost is cumulative, so a
+    series that falls by more than MEASURE_TOLERANCE_USD from one measure to the next has reset (an engine that
+    restarted its total): then the highest measure is taken, not the latest, and the session is flagged. A fall
+    inside the tolerance is noise and the latest still wins.
+    """
     oldest = datetime.min.replace(tzinfo=timezone.utc)
-    return max(enumerate(measures), key=lambda m: (m[1][0] or oldest, m[0]))[1][1]
+    ordered = [m[1][1] for m in sorted(enumerate(measures), key=lambda m: (m[1][0] or oldest, m[0]))]
+    reset = any(a - b > MEASURE_TOLERANCE_USD for a, b in pairwise(ordered))
+    return (max(ordered) if reset else ordered[-1]), reset
 
 
 def _when(stamp: datetime | None) -> str:
@@ -494,14 +551,39 @@ def _coverage_groups(result: Result) -> tuple[SessionRow, SessionRow]:
     return everything, recent
 
 
-def _agreement(result: Result) -> tuple[int, int, list[tuple[SessionRow, float]]]:
+def _delta(row: SessionRow) -> float:
+    """What the requests sum to, less the measure (a measured row only)."""
+    return row.owner + row.untied - (row.last_measure or 0.0)
+
+
+def _unexplained(row: SessionRow) -> float:
+    """The residual left after the tail and the cost before capture."""
+    return round(_delta(row) - row.tail_usd + (row.carried_usd or 0.0), 9) + 0.0  # no -0.00 from float noise
+
+
+def _agreement(result: Result) -> tuple[int, int, list[tuple[SessionRow, float]], int]:
+    """(within the tolerance, checked, the rows outside it with their delta, within it once the tail is taken off)."""
     checked = [r for r in result.sessions if r.last_measure is not None]
-    outside = [
-        (r, (r.owner + r.untied) - r.last_measure)
+    outside = [(r, _delta(r)) for r in checked if abs(_delta(r)) > MEASURE_TOLERANCE_USD]
+    adjusted = sum(
+        1
         for r in checked
-        if r.last_measure is not None and abs(r.owner + r.untied - r.last_measure) > MEASURE_TOLERANCE_USD
-    ]
-    return len(checked) - len(outside), len(checked), outside
+        if abs(_delta(r)) <= MEASURE_TOLERANCE_USD or abs(_delta(r) - r.tail_usd) <= MEASURE_TOLERANCE_USD
+    )
+    return len(checked) - len(outside), len(checked), outside, adjusted
+
+
+def _explained(row: SessionRow) -> str:
+    """The residual split of an outside row: the named causes, then what stays unexplained."""
+    parts = []
+    if row.measure_reset:
+        parts.append("measure reset")
+    if row.tail_n:
+        parts.append(f"after the last measure: {_usd(row.tail_usd)} ({row.tail_n} requests)")
+    if row.carried_usd is not None:
+        parts.append(f"cost before capture: {_usd(row.carried_usd)}")
+    parts.append(f"unexplained: {_usd(_unexplained(row))}")
+    return "; ".join(parts)
 
 
 def _untied_text(row: SessionRow) -> str:
@@ -524,11 +606,39 @@ def _no_id_label(version: str) -> str:
     return "no agent_id"
 
 
+def _measure_lines(result: Result) -> list[str]:
+    """The measure agreement lines of the Checks block."""
+    if result.windowed:
+        return ["  measure agreement: not checked in a --since/--until window (the measure is cumulative)"]
+    within, checked, outside, adjusted = _agreement(result)
+    out: list[str] = []
+    if checked == 0:
+        out.append(f"  measure agreement: {MEASURE_NOT_CHECKED}")
+    else:
+        out.append(
+            f"  measure agreement: {within} of {checked} sessions within ${MEASURE_TOLERANCE_USD:.2f} of the last measure cost"
+        )
+        out.append(
+            f"  measure agreement, tail-adjusted: {adjusted} of {checked} sessions within ${MEASURE_TOLERANCE_USD:.2f}"
+            " (the requests stamped after the last measure taken off)"
+        )
+        resets = sum(1 for r in result.sessions if r.measure_reset)
+        if resets:
+            out.append(f"  measure reset: {resets} sessions (the highest measure is used)")
+    for row, delta in sorted(outside, key=lambda o: -abs(o[1]))[:FLAGGED_SHOWN]:
+        out.append(
+            f"    outside: {short(row.session)} requests differ from the measure by {_usd(delta)}; {_explained(row)}"
+        )
+    if len(outside) > FLAGGED_SHOWN:
+        out.append(f"    ... and {len(outside) - FLAGGED_SHOWN} more outside")
+    return out
+
+
 def format_table(result: Result, capture: Capture, limit: int) -> str:
     out: list[str] = []
     ranked = result.prompts
     if not result.sessions:
-        return "no costed requests found: nothing to rank"
+        return with_unreadable("no costed requests found: nothing to rank", capture.unparsed)
     out.append(
         f"Costliest prompts by owner cost (the prompt's own requests plus the requests of the subagents it dispatched): "
         f"{len(ranked)} prompts, top {min(limit, len(ranked))}"
@@ -626,21 +736,13 @@ def format_table(result: Result, capture: Capture, limit: int) -> str:
         out.append(
             f"  partition: owner totals + untied = deduplicated request sum in all {len(result.sessions)} sessions"
         )
-    if result.windowed:
-        out.append("  measure agreement: not checked in a --since/--until window (the measure is cumulative)")
-    else:
-        within, checked, outside = _agreement(result)
-        out.append(
-            f"  measure agreement: {within} of {checked} sessions within ${MEASURE_TOLERANCE_USD:.2f} of the last measure cost"
-        )
-        for row, delta in sorted(outside, key=lambda o: -abs(o[1]))[:FLAGGED_SHOWN]:
-            out.append(f"    outside: {short(row.session)} requests differ from the measure by {_usd(delta)}")
-        if len(outside) > FLAGGED_SHOWN:
-            out.append(f"    ... and {len(outside) - FLAGGED_SHOWN} more outside")
+    out.extend(_measure_lines(result))
     out.append(
-        f"  unparsed lines: {capture.unparsed}; mirrored requests counted once: {capture.mirrored}; "
+        f"  mirrored requests counted once: {capture.mirrored}; "
         f"requests without a usable cost left out: {capture.uncosted}"
     )
+    if capture.unparsed:
+        out.append(f"  {unreadable_note(capture.unparsed)}")
     return "\n".join(out)
 
 
@@ -660,7 +762,7 @@ def _rounded(value: Any) -> Any:
 
 def to_json(result: Result, capture: Capture, limit: int) -> str:
     everything, recent = _coverage_groups(result)
-    within, checked, outside = _agreement(result)
+    within, checked, outside, adjusted = _agreement(result)
 
     def group(row: SessionRow) -> dict[str, Any]:
         return {
@@ -700,6 +802,10 @@ def to_json(result: Result, capture: Capture, limit: int) -> str:
                 **group(r),
                 "untied_causes": {c: r.untied_by[c] for c in CAUSES if r.untied_by[c]},
                 "last_measure_usd": r.last_measure,
+                "tail_usd": r.tail_usd,
+                "tail_requests": r.tail_n,
+                "measure_reset": r.measure_reset,
+                "cost_before_capture_usd": r.carried_usd,
             }
             for r in sorted(result.sessions, key=lambda r: (-r.untied, r.session))[:limit]
         ],
@@ -712,10 +818,22 @@ def to_json(result: Result, capture: Capture, limit: int) -> str:
         "checks": {
             "partition_failed_sessions": len(result.partition_off),
             "measure_sessions_within_tolerance": None if result.windowed else within,
+            "measure_sessions_tail_adjusted_within": None if result.windowed else adjusted,
             "measure_sessions_checked": None if result.windowed else checked,
+            "measure_reset_sessions": None if result.windowed else sum(1 for r in result.sessions if r.measure_reset),
+            "measure_note": MEASURE_NOT_CHECKED if checked == 0 and not result.windowed else None,
             "measure_outside": []
             if result.windowed
-            else [{"session": full(r.session), "delta_usd": d} for r, d in outside],
+            else [
+                {
+                    "session": full(r.session),
+                    "delta_usd": d,
+                    "tail_usd": r.tail_usd,
+                    "tail_requests": r.tail_n,
+                    "unexplained_usd": _unexplained(r),
+                }
+                for r, d in outside
+            ],
         },
         "unparsed_lines": capture.unparsed,
         "mirrored_requests": capture.mirrored,

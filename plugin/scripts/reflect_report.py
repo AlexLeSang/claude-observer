@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The one command the usage-reflection skill runs: a bounded `agent_telemetry.py report` over this project's plugin capture.
 
-    reflect_report.py <view> [--limit N] [--capture PATH]
+    reflect_report.py <view> [--limit N] [--since T] [--until T] [--capture PATH] [--json]
 
 Run it from the project directory. It finds the project home the way the /observer pane does (the main checkout,
 also from a linked worktree), reads only the usage-observer plugin's own capture for that home, runs one report
@@ -48,12 +48,24 @@ VIEWS = (
 # `personas` is the old name of `subagents`, kept so existing calls still run; it is run, and
 # printed in the `view:` line, as `subagents`.
 VIEW_ALIASES = {"personas": "subagents"}
+# The views that take a date window (`--since`/`--until`, passed to the report as given); the others read no time.
+WINDOWED_VIEWS = ("sessions", "subagents", "models", "tickets", "digest", "prompts", "personas")
+# A window bound is ISO-8601 text: it starts with a digit, then ASCII letters, digits and `:.+-` and a space, at most this long. The report
+# parses it; this only keeps what is handed on as an argument plain.
+WINDOW_VALUE_MAX = 64
+# The views that print one JSON document with `--json` (named fields, no column width; a long subagent, model or tool name is still cut at 64 characters): the report's own
+# `--json` is passed on for these only, and any other view with `--json` is refused (exit 2).
+JSON_VIEWS = ("plugins", "subagents", "personas", "skills", "sessions")
+WINDOW_VALUE = re.compile(r"[0-9][0-9A-Za-z:.+ -]*", re.ASCII)
 MIN_PYTHON = (3, 10)
 DEFAULT_LIMIT = 5
 DEFAULT_CAPTURE = "logs/agent-telemetry.mod.jsonl"
 MARKER_RECORDS = 5
 MARKER_BYTES = 64 * 1024
 REPORT_TIMEOUT_S = 300
+# The tickets view reads transcripts for as long as this, then prints the rows it has with a note of how far it got.
+# It must end before REPORT_TIMEOUT_S, which kills the report and so prints nothing.
+TICKETS_SCAN_BUDGET_S = 240
 BOM = b"\xef\xbb\xbf"
 ASCII_DIGITS = re.compile(r"[0-9]+")
 FILTER_LINE = re.compile(r"^project filter: .* -- kept (\d+) by label, (\d+) by session; dropped (\d+)", re.MULTILINE)
@@ -158,7 +170,15 @@ def resolve_capture(home: Path, capture_arg: str | None) -> tuple[Path, str]:
     return capture, shown
 
 
-def report_argv(view: str, capture: Path, limit: int, board: Path | None) -> list[str]:
+def report_argv(
+    view: str,
+    capture: Path,
+    limit: int,
+    board: Path | None,
+    since: str | None = None,
+    until: str | None = None,
+    as_json: bool = False,
+) -> list[str]:
     """The exact command line of the report: one fixed view, never `--all-projects`."""
     argv = [
         sys.executable,
@@ -172,8 +192,14 @@ def report_argv(view: str, capture: Path, limit: int, board: Path | None) -> lis
         "--limit",
         str(limit),
     ]
+    if since is not None:
+        argv += ["--since", since]
+    if until is not None:
+        argv += ["--until", until]
     if board is not None:
-        argv += ["--board", str(board)]
+        argv += ["--board", str(board), "--scan-seconds", str(TICKETS_SCAN_BUDGET_S)]
+    if as_json:
+        argv.append("--json")
     if view == "digest":
         argv += ["--out", "-"]  # to stdout: the runner never writes a file
     return argv
@@ -195,7 +221,26 @@ class _Parser(argparse.ArgumentParser):
         self.exit(2, f"{self.format_usage()}{self.prog}: error: {message}\nallowed views: {', '.join(VIEWS)}\n")
 
 
-def run(view: str, limit: int, capture_arg: str | None, cwd: Path) -> int:
+def window_bound(text: str) -> str:
+    """An argparse `type=` for `--since` and `--until`: plain ISO-8601 characters only (WINDOW_VALUE, at most
+    WINDOW_VALUE_MAX), so nothing odd is handed on as an argument. Whether it is a date is the report's call."""
+    if len(text) > WINDOW_VALUE_MAX or WINDOW_VALUE.fullmatch(text) is None:
+        raise argparse.ArgumentTypeError(
+            f"must be an ISO-8601 date or timestamp of at most {WINDOW_VALUE_MAX} characters, such as 2026-10-01 "
+            "or 2026-10-01T10:00:00Z"
+        )
+    return text
+
+
+def run(
+    view: str,
+    limit: int,
+    capture_arg: str | None,
+    cwd: Path,
+    since: str | None = None,
+    until: str | None = None,
+    as_json: bool = False,
+) -> int:
     home = project_home(cwd)
     board: Path | None = None
     if view == "tickets":
@@ -206,7 +251,7 @@ def run(view: str, limit: int, capture_arg: str | None, cwd: Path) -> int:
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     try:
         ran = subprocess.run(
-            report_argv(view, capture, limit, board),
+            report_argv(view, capture, limit, board, since, until, as_json),
             cwd=home,
             env=env,
             capture_output=True,
@@ -219,7 +264,9 @@ def run(view: str, limit: int, capture_arg: str | None, cwd: Path) -> int:
     # What a view printed is read by the model next: nothing a terminal or a model could take for a command
     # gets through, whichever name or value the view failed to clean.
     out = printable_text(ran.stdout.decode("utf-8", errors="replace"))
-    if ran.returncode == 0 and label_filter_kept_nothing(out):
+    # With --json the report prints its `project filter:` line on stderr, not in the document.
+    err = printable_text(ran.stderr.decode("utf-8", errors="replace"))
+    if ran.returncode == 0 and (label_filter_kept_nothing(out) or label_filter_kept_nothing(err)):
         raise Refusal(
             "the project label matched none of this capture's sessions, so the report would be empty "
             "(the label in .claude/settings.json, or the transcripts the session fallback reads, do not match "
@@ -227,7 +274,7 @@ def run(view: str, limit: int, capture_arg: str | None, cwd: Path) -> int:
         )
     sys.stdout.write(f"source: {shown} view: --{view}\n{out}")
     sys.stdout.flush()
-    sys.stderr.write(printable_text(ran.stderr.decode("utf-8", errors="replace")))
+    sys.stderr.write(err)
     return ran.returncode
 
 
@@ -246,13 +293,45 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--limit", type=positive_int, default=DEFAULT_LIMIT, help=f"rows per list (default {DEFAULT_LIMIT})"
     )
+    parser.add_argument(
+        "--since", type=window_bound, help="only requests at or after this ISO-8601 date or time (a date is 00:00 UTC)"
+    )
+    parser.add_argument(
+        "--until", type=window_bound, help="only requests at or before this ISO-8601 date or time (a date is 00:00 UTC)"
+    )
     parser.add_argument("--capture", help="the plugin capture, relative to the project home or absolute")
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help=f"print one JSON document, for the views {', '.join(JSON_VIEWS)} only",
+    )
     args = parser.parse_args(argv)
     if args.view not in VIEWS:
         print(f"unknown view {args.view!r}; allowed views: {', '.join(VIEWS)}", file=sys.stderr)
         return 2
+    for flag, bound in (("--since", args.since), ("--until", args.until)):
+        if bound is not None and args.view not in WINDOWED_VIEWS:
+            print(
+                f"the {args.view} view takes no {flag}; the views with a date window are {', '.join(WINDOWED_VIEWS)}",
+                file=sys.stderr,
+            )
+            return 2
+    if args.json and args.view not in JSON_VIEWS:
+        print(
+            f"the {args.view} view takes no --json; the views with a JSON form are {', '.join(JSON_VIEWS)}",
+            file=sys.stderr,
+        )
+        return 2
     try:
-        return run(VIEW_ALIASES.get(args.view, args.view), args.limit, args.capture, Path.cwd())
+        return run(
+            VIEW_ALIASES.get(args.view, args.view),
+            args.limit,
+            args.capture,
+            Path.cwd(),
+            args.since,
+            args.until,
+            args.json,
+        )
     except Refusal as refusal:
         print(str(refusal), file=sys.stderr)
         return refusal.code

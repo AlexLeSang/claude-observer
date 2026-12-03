@@ -136,8 +136,8 @@ class Analysis:
     headline: Row = dataclasses.field(default_factory=Row)  # main loop and agent_id loops
     stepped: Row = dataclasses.field(default_factory=Row)  # keyless subagents matched to a step: a lower bound
     not_attributable: int = 0  # keyless subagent requests with no unique step match: requests, no misses
-    gaps_past_lifetime: int = 0  # main-loop gaps past a known lifetime, miss or not
-    gaps_unknown: int = 0  # main-loop gaps over 5 min where no write of the loop carried a split
+    gaps_past_lifetime: int = 0  # gaps past a known lifetime (main and agent_id loops), miss or not
+    gaps_unknown: int = 0  # gaps over 5 min (main and agent_id loops) with no known lifetime
     split_checked: int = 0  # requests with a non-zero split
     split_violations: int = 0  # of those, 5m + 1h != cache_creation_tokens
 
@@ -240,7 +240,7 @@ def label(prev: Req, now: Req, lifetime: float | None) -> str:
 
 
 def _judge(
-    reqs: list[Req], excused: Callable[[float, float], bool], *, is_main: bool, out: Row, gaps: Analysis | None
+    reqs: list[Req], excused: Callable[[float, float], bool], *, out: Row, gaps: Analysis | None
 ) -> dict[int, Miss]:
     """Pairs, misses and rebuilds of one loop (`reqs` sorted by time) added to `out`; the misses by id of the
     missing request. `excused(lo, hi)` says whether a compaction of the loop lies in (lo, hi]."""
@@ -248,11 +248,13 @@ def _judge(
     known: float | None = None
     for prev, now in itertools.pairwise(reqs):
         known = dh.lifetime(prev.cc5m, prev.cc1h) or known  # the lifetime of the loop's last non-zero split
+        # With no split seen yet in the loop, the lifetime is that of the missing request's own split.
+        life = known if known is not None else dh.lifetime(now.cc5m, now.cc1h)
         out.pairs += 1
-        if is_main and gaps is not None and now.t - prev.t > TTL_5M:
-            if known is None:
+        if gaps is not None and now.t - prev.t > TTL_5M:
+            if life is None:
                 gaps.gaps_unknown += 1
-            elif now.t - prev.t > known:
+            elif now.t - prev.t > life:
                 gaps.gaps_past_lifetime += 1
         expected = prev.tokens[2] + prev.tokens[3]
         shortfall = expected - now.tokens[2]
@@ -262,8 +264,8 @@ def _judge(
             out.rebuilds += 1
             continue
         prompt = now.tokens[0] + now.tokens[2] + now.tokens[3]
-        cost = shortfall_cost(now.model, known if known is not None else TTL_5M, shortfall, prompt, now.speed)
-        miss = Miss(label(prev, now, known), shortfall, cost)
+        cost = shortfall_cost(now.model, life if life is not None else TTL_5M, shortfall, prompt, now.speed)
+        miss = Miss(label(prev, now, life), shortfall, cost)
         out.misses.append(miss)
         found[id(now)] = miss
     return found
@@ -316,16 +318,16 @@ def analyse(reqs: list[Req], steps: list[Step], compactions: list[Compaction]) -
     if main:
         out.headline.loops += 1
         out.headline.requests += len(main)
-        _judge(main, index.excuses_main, is_main=True, out=out.headline, gaps=out)
+        _judge(main, index.excuses_main, out=out.headline, gaps=out)
     for agent, loop in agents.items():
         out.headline.loops += 1
         out.headline.requests += len(loop)
-        _judge(loop, index.agent_excuser(agent), is_main=False, out=out.headline, gaps=None)
+        _judge(loop, index.agent_excuser(agent), out=out.headline, gaps=out)
     loops, out.not_attributable = step_loops(keyless, steps)
     for agent, loop in loops.items():  # the step names the agent: its native compaction excuses it, as for agent_id
         out.stepped.loops += 1
         out.stepped.requests += len(loop)
-        _judge(loop, index.agent_excuser(agent), is_main=False, out=out.stepped, gaps=None)
+        _judge(loop, index.agent_excuser(agent), out=out.stepped, gaps=None)
     return out
 
 
@@ -397,7 +399,7 @@ def summary_lines(total: Analysis) -> list[str]:
     if total.not_attributable:
         lines.append(f"  subagents without agent_id, not attributable: {_count(total.not_attributable, 'request')}")
     if total.gaps_unknown:
-        lines.append(f"  main-loop gaps over 5 min with unknown lifetime (judged at 5 min): {total.gaps_unknown:,}")
+        lines.append(f"  gaps over 5 min with unknown lifetime (judged at 5 min): {total.gaps_unknown:,}")
     rebuilds = head.rebuilds + step.rebuilds
     if rebuilds:
         lines.append(f"  expected rebuilds, a compaction in between: {rebuilds:,}")

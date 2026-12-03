@@ -38,6 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_session_report as sr
 import agent_tool_report as tr
 from agent_iteration_report import as_int, format_table, plural, unreadable_note, with_unreadable
+from agent_usage_report import first_key, instant_key
 
 if TYPE_CHECKING:
     from agent_telemetry import ProjectFilter
@@ -117,7 +118,7 @@ class ModelReport:
 
 
 def build_report(capture: sr.Capture) -> ModelReport:
-    event_prompts = {(r.session, r.prompt) for r in capture.requests if r.loop}
+    prompts = sr.event_prompts(capture)
     sessions: dict[str, SessionGroups] = {}
 
     def entry(request: sr.Request) -> SessionGroups:
@@ -129,19 +130,19 @@ def build_report(capture: sr.Capture) -> ModelReport:
     for step in capture.steps:
         # A prompt that has loop events is counted from them; its steps only add stop reasons.
         group = entry(step)
-        if (step.session, step.prompt) not in event_prompts:
+        if (step.session, step.prompt) not in prompts:
             _count(group, step)
         elif step.timestamp:
             _stamp(group, step)
         if step.stop:
             group.group(step).stops[step.stop] += 1
-    ordered = sorted(sessions.values(), key=lambda s: (s.last, s.session), reverse=True)
+    ordered = sorted(sessions.values(), key=lambda s: (instant_key(s.last), s.session), reverse=True)
     return ModelReport(ordered, capture.unreadable)
 
 
 def _stamp(session: SessionGroups, request: sr.Request) -> None:
-    session.first = min(session.first or request.timestamp, request.timestamp)
-    session.last = max(session.last, request.timestamp)
+    session.first = min(session.first or request.timestamp, request.timestamp, key=first_key)
+    session.last = max(session.last, request.timestamp, key=instant_key)
 
 
 def _count(session: SessionGroups, request: sr.Request) -> None:

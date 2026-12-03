@@ -55,8 +55,16 @@ from typing import TYPE_CHECKING, Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_session_report as sr
 import agent_tool_report as tr
-from agent_context_fill import text_of
-from agent_iteration_report import NATIVE_TOKEN_KEYS, as_int, format_table, plural
+from agent_context_fill import agent_of, text_of
+from agent_iteration_report import (
+    NATIVE_TOKEN_KEYS,
+    as_int,
+    format_table,
+    plural,
+    unreadable_notes,
+    with_unreadable,
+)
+from agent_usage_report import first_key, instant_key
 from safe_name import clean_name
 
 if TYPE_CHECKING:
@@ -114,6 +122,7 @@ class RawSession:
 @dataclasses.dataclass
 class Capture:
     sessions: dict[str, RawSession] = dataclasses.field(default_factory=dict)
+    unreadable: int = 0  # capture lines that were not JSON objects
 
     def session(self, session: str) -> RawSession:
         return self.sessions.setdefault(session, RawSession())
@@ -128,7 +137,8 @@ def _sized(items: object, key: str) -> dict[str, int]:
     out: dict[str, int] = {}
     for item in items if isinstance(items, list) else []:
         if isinstance(item, dict) and item.get(key) is not None:
-            out[str(item[key])] = out.get(str(item[key]), 0) + _size(item.get("chars"))
+            name = text_of(item[key], cut=False)  # a name can not forge a line; cut where it is printed
+            out[name] = out.get(name, 0) + _size(item.get("chars"))
     return out
 
 
@@ -140,23 +150,23 @@ def _earlier(current: FirstRequest | None, ts: str, tokens: list[float]) -> Firs
     """The request that started first: `current`, or one at `ts` with `tokens`
     (fresh input, output, cache read, cache creation)."""
     candidate = FirstRequest(ts, tokens[0] + tokens[2] + tokens[3])
-    return candidate if current is None or ts < current.ts else current
+    return candidate if current is None or instant_key(ts) < instant_key(current.ts) else current
 
 
 def _stamp(raw: RawSession, ts: str) -> None:
     if ts:
-        raw.first_ts = min(raw.first_ts or ts, ts)
-        raw.last_ts = max(raw.last_ts, ts)
+        raw.first_ts = min(raw.first_ts or ts, ts, key=first_key)
+        raw.last_ts = max(raw.last_ts, ts, key=instant_key)
 
 
 def _native(out: Capture, record: dict[str, Any], kind: str) -> None:
-    raw = out.session(text_of(record.get("session")))
+    raw = out.session(text_of(record.get("session"), cut=False))
     ts = text_of(record.get("ts"), "")
     if kind == "step":
         usage = record.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         tokens = [tr.as_number(usage.get(key)) or 0.0 for key in NATIVE_TOKEN_KEYS]
-        agent = tr.as_str(record.get("agent"))
+        agent = agent_of(record.get("agent"))
         if agent is None:
             raw.requests.append(_request(ts, tokens))
         else:
@@ -178,8 +188,8 @@ def _native(out: Capture, record: dict[str, Any], kind: str) -> None:
                 ts,
                 text_of(record.get("attachment")),
                 text_of(record.get("origin")),
-                tr.as_str(record.get("origin_event")),
-                tr.as_str(record.get("agent")),
+                None if record.get("origin_event") is None else text_of(record.get("origin_event")),
+                agent_of(record.get("agent")),
                 clean_name(tr.as_str(record.get("agent_type"))),
                 _size(record.get("chars")),
             )
@@ -190,7 +200,8 @@ def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> 
     """The fixed context records, main-loop first requests and the sessions that
     pass `project_filter`; native records are filtered by their session."""
     out = Capture()
-    for record in tr.capture_records(capture):
+    skipped = tr.Skipped()
+    for record in tr.capture_records(capture, skipped):
         kind = record.get("kind")
         if kind in (*FIXED_KINDS, "step"):
             if project_filter is None or project_filter.keep({"session.id": record.get("session")}):
@@ -207,6 +218,7 @@ def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> 
     for raw in out.sessions.values():
         first = baseline(raw)
         raw.requests = [first] if first else []
+    out.unreadable = skipped.lines
     return out
 
 
@@ -251,8 +263,8 @@ class SessionFixed:
         return sum(self.tools.values())
 
     def in_first(self, attachment: Attachment) -> bool:
-        after_compose = self.compose_ts is None or attachment.ts >= self.compose_ts
-        return after_compose and (self.first_ts is None or attachment.ts < self.first_ts)
+        after_compose = self.compose_ts is None or instant_key(attachment.ts) >= instant_key(self.compose_ts)
+        return after_compose and (self.first_ts is None or instant_key(attachment.ts) < instant_key(self.first_ts))
 
     @property
     def attachments_first(self) -> int:
@@ -276,13 +288,14 @@ class FixedReport:
     sessions: list[SessionFixed]
     startup_only: int = 0  # sessions with fixed records and no baseline request, not listed
     startup_no_compose: int = 0  # of those, the ones with no compose record either
+    unreadable: int = 0  # capture lines that were not JSON objects
 
 
 def baseline(raw: RawSession) -> FirstRequest | None:
     """The first main-loop request at or after the first compose record (the
     earliest one without a compose record); None when there is none."""
-    later = [r for r in raw.requests if raw.compose_ts is None or r.ts >= raw.compose_ts]
-    return min(later, key=lambda r: r.ts, default=None)
+    later = [r for r in raw.requests if raw.compose_ts is None or instant_key(r.ts) >= instant_key(raw.compose_ts)]
+    return min(later, key=lambda r: instant_key(r.ts), default=None)
 
 
 def _session_fixed(session: str, raw: RawSession) -> SessionFixed:
@@ -327,9 +340,9 @@ def build_report(capture: Capture) -> FixedReport:
         if raw.sections is not None or raw.blocks is not None or raw.tools or raw.attachments
     ]
     sessions = [s for s in found if s.first_ts is not None]
-    sessions.sort(key=lambda s: (s.last, s.session), reverse=True)
+    sessions.sort(key=lambda s: (instant_key(s.last), s.session), reverse=True)
     startup = [s for s in found if s.first_ts is None]
-    return FixedReport(sessions, len(startup), sum(s.compose_ts is None for s in startup))
+    return FixedReport(sessions, len(startup), sum(s.compose_ts is None for s in startup), capture.unreadable)
 
 
 # --- formatting ------------------------------------------------------------------
@@ -380,7 +393,7 @@ def _by_id(sessions: list[SessionFixed], parts: str) -> list[list[str]]:
         for name, chars in (getattr(s, parts) or {}).items():
             sizes[name].append(chars)
     ordered = sorted(sizes.items(), key=lambda item: (-sum(item[1]) / len(item[1]), item[0]))
-    return [[name, f"{len(values):,}", _mean(values)] for name, values in ordered]
+    return [[text_of(name), f"{len(values):,}", _mean(values)] for name, values in ordered]
 
 
 def _id_block(title: str, label: str, rows: list[list[str]]) -> list[str]:
@@ -471,9 +484,12 @@ def _notes(sessions: list[SessionFixed], startup_only: int = 0, no_compose: int 
 
 def format_report(report: FixedReport, limit: int | None = None) -> str:
     if not report.sessions and report.startup_only:
-        return f"No session with a main-loop request; {plural(report.startup_only, 'startup-only session')} not listed."
+        return with_unreadable(
+            f"No session with a main-loop request; {plural(report.startup_only, 'startup-only session')} not listed.",
+            report.unreadable,
+        )
     if not report.sessions:
-        return "No fixed context records found; they need the plugin capture."
+        return with_unreadable("No fixed context records found; they need the plugin capture.", report.unreadable)
     shown = report.sessions[: limit or sr.DEFAULT_SESSION_LIMIT]
     hidden = len(report.sessions) - len(shown)
     older = f"; {plural(hidden, 'older session')} not shown, raise --limit" if hidden else ""
@@ -485,7 +501,7 @@ def format_report(report: FixedReport, limit: int | None = None) -> str:
         _tool_block(shown),
         _agent_block(shown),
     ]
-    notes = _notes(shown, report.startup_only, report.startup_no_compose)
+    notes = [*_notes(shown, report.startup_only, report.startup_no_compose), *unreadable_notes(report.unreadable)]
     if notes:
         blocks.append(["Notes", *notes])
     return "\n\n".join("\n".join(block) for block in blocks if block)

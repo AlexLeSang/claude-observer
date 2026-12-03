@@ -45,6 +45,9 @@ from typing import TYPE_CHECKING, Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
 import transcript_iterator as ti
+from agent_context_fill import text_of
+from agent_iteration_report import with_unreadable
+from agent_usage_report import instant_key
 from model_prices import (
     CACHE_WRITE_1H,
     CACHE_WRITE_5M,
@@ -53,7 +56,7 @@ from model_prices import (
     prompt_tokens,
     unpriced_footer,
 )
-from safe_name import clean_name, clean_name_or
+from safe_name import clean_name, clean_name_or, model_label, printable_line
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -174,6 +177,9 @@ class SkillEvents:
     )
     # prompt.id -> [tokens, cost_usd], as in the tool view.
     prompt_usage: dict[str, list[float]] = dataclasses.field(default_factory=lambda: defaultdict(lambda: [0.0, 0.0]))
+    unreadable: int = 0  # capture lines that were not JSON objects
+    unreadable_transcripts: int = 0  # transcript lines that were not JSON objects
+    symlinked_transcripts: int = 0  # transcripts left out because they are symbolic links
 
 
 def _str(value: object) -> str | None:
@@ -218,7 +224,8 @@ def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> S
     always within an activation's own session and prompt) and every native
     plugin `skill` record (its keep/drop verdict is taken here, once) and `tool` record."""
     events = SkillEvents()
-    for record in tr.capture_records(capture):
+    skipped = tr.Skipped()
+    for record in tr.capture_records(capture, skipped):
         if "payload" not in record:
             if record.get("source") == "mod":
                 _native(record, events, project_filter)
@@ -258,20 +265,21 @@ def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> S
                 usage = events.prompt_usage[str(prompt) if prompt is not None else "?"]
                 usage[0] += sum(tr.as_number(attrs.get(key)) or 0.0 for key in tr.API_TOKEN_KEYS)
                 usage[1] += tr.as_cost(attrs.get("cost_usd")) or 0.0
+    events.unreadable = skipped.lines
     return events
 
 
 # --- name recovery ---------------------------------------------------------------
 
 
-def _order(item: Activation | SkillCall) -> tuple[float, str]:
-    return (item.sequence if item.sequence is not None else float("inf"), item.timestamp or "")
+def _order(item: Activation | SkillCall) -> tuple[float, tuple[float, str]]:
+    return (item.sequence if item.sequence is not None else float("inf"), instant_key(item.timestamp))
 
 
 def _follows(call: SkillCall, activation: Activation) -> bool:
     if call.sequence is not None and activation.sequence is not None:
         return call.sequence > activation.sequence
-    return (call.timestamp or "") >= (activation.timestamp or "")
+    return instant_key(call.timestamp)[0] >= instant_key(activation.timestamp)[0]
 
 
 def _by_prompt(items: Iterable[Any]) -> dict[tuple[str | None, str | None], list[Any]]:
@@ -309,7 +317,7 @@ def _apply_plugin_records(events: SkillEvents) -> None:
 
     activations = _by_prompt(events.activations)
     for key, records in _by_prompt(events.native_skills).items():
-        names = [record.name for record in sorted(records, key=lambda record: record.timestamp or "")]
+        names = [record.name for record in sorted(records, key=lambda record: instant_key(record.timestamp))]
         in_prompt = sorted(activations.get(key, []), key=_order)
         for activation in in_prompt:
             if not activation.unnamed and activation.name in names:
@@ -378,16 +386,18 @@ def _scan_record(
             slashes[key] = name
 
 
-def _scan_transcripts(sessions: set[str], dirs: list[Path]) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+def _scan_transcripts(
+    sessions: set[str], dirs: list[Path], skipped: tr.Skipped | None = None
+) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
     """(tool_use_id -> skill of a Skill tool_use, (session, promptId) -> first
-    slash command) from the transcripts of `sessions` under `dirs`."""
+    slash command) from the transcripts of `sessions` under `dirs`; their unreadable lines are counted in `skipped`."""
     uses: dict[str, str] = {}
     slashes: dict[tuple[str, str], str] = {}
     for directory in dirs:
-        for context in ti.discover_transcripts(directory):
+        for context in ti.discover_transcripts(directory, skipped=skipped):
             if context.session_id not in sessions:
                 continue
-            for record in ti.read_jsonl(context.transcript_path, context.root):
+            for record in ti.read_jsonl(context.transcript_path, context.root, skipped):
                 _scan_record(record, context.session_id, uses, slashes)
     return uses, slashes
 
@@ -397,7 +407,10 @@ def _apply_transcripts(events: SkillEvents, dirs: list[Path]) -> None:
     sessions = {activation.session for activation in unnamed if activation.session}
     if not sessions:
         return
-    uses, slashes = _scan_transcripts(sessions, dirs)
+    skipped = tr.Skipped()
+    uses, slashes = _scan_transcripts(sessions, dirs, skipped)
+    events.unreadable_transcripts = skipped.lines
+    events.symlinked_transcripts = skipped.links
     for activation in unnamed:
         if activation.tool_use_id in uses:
             _name(activation, uses[activation.tool_use_id], FROM_TRANSCRIPT_TOOL)
@@ -514,12 +527,12 @@ def _load_agents(events: SkillEvents) -> list[tuple[NativeSkill, str | None, boo
     paired one to one per session, prompt and name in timestamp order, a call
     no earlier than the load. (load, agent, paired)."""
     calls: dict[tuple[str | None, str | None, str], list[NativeCall]] = defaultdict(list)
-    for call in sorted(events.native_calls, key=lambda call: call.timestamp or ""):
+    for call in sorted(events.native_calls, key=lambda call: instant_key(call.timestamp)):
         calls[(call.session, call.prompt, call.name)].append(call)
     loads = []
-    for load in sorted(events.native_skills, key=lambda load: load.timestamp or ""):
+    for load in sorted(events.native_skills, key=lambda load: instant_key(load.timestamp)):
         free = calls.get((load.session, load.prompt, load.name), [])
-        match = next((call for call in free if (call.timestamp or "") >= (load.timestamp or "")), None)
+        match = next((call for call in free if instant_key(call.timestamp)[0] >= instant_key(load.timestamp)[0]), None)
         if match is not None:
             free.remove(match)
         loads.append((load, match.agent if match else None, match is not None))
@@ -531,7 +544,7 @@ def skill_overhead(events: SkillEvents) -> Overhead:
     requests of the loading agent until it compacts -- the first writes the
     skill to the cache, each later one re-reads it."""
     steps: dict[tuple[str | None, str | None], list[NativeStep]] = defaultdict(list)
-    for step in sorted(events.steps, key=lambda step: step.timestamp):
+    for step in sorted(events.steps, key=lambda step: instant_key(step.timestamp)):
         steps[(step.session, step.agent)].append(step)
     overhead = Overhead(skills=defaultdict(OverheadStats))
     for load, agent, paired in _load_agents(events):
@@ -543,10 +556,15 @@ def skill_overhead(events: SkillEvents) -> Overhead:
         stats.tokens += tokens
         overhead.assumed_main += not paired
         start = load.timestamp or ""
-        end = min((ts for ts in events.compactions.get((load.session, agent), []) if ts > start), default=None)
-        window = [step for step in steps.get((load.session, agent), []) if step.timestamp > start]
+        begun = instant_key(start)[0]
+        end = min(
+            (ts for ts in events.compactions.get((load.session, agent), []) if instant_key(ts)[0] > begun),
+            key=instant_key,
+            default=None,
+        )
+        window = [step for step in steps.get((load.session, agent), []) if instant_key(step.timestamp)[0] > begun]
         if end is not None:
-            window = [step for step in window if step.timestamp < end]
+            window = [step for step in window if instant_key(step.timestamp)[0] < instant_key(end)[0]]
         for index, step in enumerate(window):
             if index:
                 stats.rereads += 1
@@ -695,7 +713,7 @@ def _sessions_table(summary: SkillSummary, limit: int) -> list[str]:
     for activation in summary.activations:
         per_session[activation.session or "?"].append(activation)
     last = {
-        session: max((a.timestamp or "" for a in activations), default="")
+        session: max((a.timestamp or "" for a in activations), key=instant_key, default="")
         for session, activations in per_session.items()
     }
     lines = [
@@ -703,7 +721,7 @@ def _sessions_table(summary: SkillSummary, limit: int) -> list[str]:
         f"{'session':<8} {'last_activation':<16} {'acts':>6}  top skills",
         "-" * 80,
     ]
-    for session in sorted(per_session, key=lambda s: (last[s], s), reverse=True)[:limit]:
+    for session in sorted(per_session, key=lambda s: (instant_key(last[s]), s), reverse=True)[:limit]:
         activations = per_session[session]
         mix = Counter(a.name for a in activations)
         top = ", ".join(
@@ -761,4 +779,162 @@ def build_report(
     events = load_events(capture, project_filter)
     recover_names(events, project_dir)
     overhead = skill_overhead(events) if events.native_skills else None
-    return format_skill_report(summarize(events), limit, overhead)
+    text = format_skill_report(summarize(events), limit, overhead)
+    return with_unreadable(text, events.unreadable, events.unreadable_transcripts, events.symlinked_transcripts)
+
+
+# --- JSON document -----------------------------------------------------------------
+
+
+def _trigger_counts(counts: Mapping[str, int], triggers: list[str]) -> dict[str, int]:
+    """Every known and observed trigger, zero where it has no activation, as the text table's columns."""
+    return {trigger: counts.get(trigger, 0) for trigger in triggers}
+
+
+def _overhead_row(stats: OverheadStats) -> dict[str, Any]:
+    return {
+        "loads": stats.loads,
+        "tokens": round(stats.tokens),
+        "rereads": stats.rereads,
+        "reread_tokens": round(stats.reread_tokens),
+        "cost_usd": round(stats.cost, 6) if stats.priced else None,
+        "cost_incomplete": stats.priced and stats.unpriced,
+    }
+
+
+def _overhead_json(overhead: Overhead) -> dict[str, Any]:
+    rows = sorted(overhead.skills.items(), key=lambda item: (-item[1].cost, -item[1].tokens, item[0]))
+    total = OverheadStats(
+        loads=sum(stats.loads for _, stats in rows),
+        tokens=sum(stats.tokens for _, stats in rows),
+        rereads=sum(stats.rereads for _, stats in rows),
+        reread_tokens=sum(stats.reread_tokens for _, stats in rows),
+        cost=sum(stats.cost for _, stats in rows),
+        unpriced=any(stats.unpriced for _, stats in rows),
+        priced=any(stats.priced for _, stats in rows),
+    )
+    return {
+        "skills": [{"skill": name, **_overhead_row(stats)} for name, stats in rows],
+        "total": _overhead_row(total),
+        "loads_assumed_main": overhead.assumed_main,
+    }
+
+
+def _sessions_json(summary: SkillSummary, limit: int) -> dict[str, Any]:
+    per_session: dict[str, list[Activation]] = defaultdict(list)
+    for activation in summary.activations:
+        per_session[activation.session or "?"].append(activation)
+    last = {
+        session: max((a.timestamp or "" for a in activations), key=instant_key, default="")
+        for session, activations in per_session.items()
+    }
+    ordered = sorted(per_session, key=lambda s: (instant_key(last[s]), s), reverse=True)
+    rows = []
+    for session in ordered[:limit]:
+        mix = Counter(a.name for a in per_session[session])
+        rows.append(
+            {
+                "session": text_of(session, cut=False),
+                "last_activation": printable_line(last[session]) if last[session] else None,
+                "activations": len(per_session[session]),
+                "skills": [
+                    {"skill": name, "activations": count}
+                    for name, count in sorted(mix.items(), key=lambda item: (-item[1], item[0]))
+                ],
+            }
+        )
+    return {"total": len(per_session), "not_shown": max(len(per_session) - limit, 0), "rows": rows}
+
+
+def to_json(
+    summary: SkillSummary,
+    overhead: Overhead | None = None,
+    limit: int | None = None,
+    *,
+    unreadable: int = 0,
+    unreadable_transcripts: int = 0,
+    symlinked_transcripts: int = 0,
+) -> dict[str, Any]:
+    """The skills view as one JSON-ready document: one object per block of the text view, named fields, counts as
+    numbers, names cleaned by the loader (never cut by the document: the text view cuts to a column), no cap on
+    the skill rows, the newest `limit` sessions (default `DEFAULT_SESSION_LIMIT`) with a not-shown count, and
+    a null where the text prints `-`. `message` is the one line printed when no activation was found (the
+    other blocks are then empty), `overhead` is null when the capture has no plugin skill records."""
+    rows = sorted(summary.skills.items(), key=lambda item: (-item[1].activations, item[0]))
+    totals: Counter[str] = Counter()
+    for stats in summary.skills.values():
+        totals.update(stats.triggers)
+    sessions = {a.session for a in summary.activations if a.session is not None}
+    prompts = {a.prompt for a in summary.activations if a.prompt is not None}
+    attributed = sorted(summary.attributed.items(), key=lambda item: (-item[1][1], -item[1][0], item[0]))
+    redacted = [a for a in summary.activations if not a.plugin_only and (a.recovered_from or a.name == REDACTED)]
+    recovered = Counter(a.recovered_from for a in redacted if a.recovered_from)
+    unpriced = {} if overhead is None else {m: len(ids) for m, ids in overhead.unpriced_steps.items()}
+    return {
+        "view": "skills",
+        "message": None if summary.activations else EMPTY_MESSAGE,
+        "triggers": summary.triggers,
+        "skills": [
+            {
+                "skill": name,
+                "source": source,
+                "activations": stats.activations,
+                "sessions": len(stats.sessions),
+                "prompts": len(stats.prompts),
+                "triggers": _trigger_counts(stats.triggers, summary.triggers),
+            }
+            for (name, source), stats in rows
+        ],
+        "total": {
+            "activations": len(summary.activations),
+            "sessions": len(sessions),
+            "prompts": len(prompts),
+            "triggers": _trigger_counts(totals, summary.triggers),
+        },
+        "sources": [
+            {
+                "source": source,
+                "triggers": _trigger_counts(counts, summary.triggers),
+                "total": sum(counts.values()),
+            }
+            for source, counts in sorted(summary.by_source.items(), key=lambda item: (-sum(item[1].values()), item[0]))
+        ],
+        "attribution": {
+            "skills": [
+                {"skill": name, "tokens": round(tokens), "cost_usd": round(cost, 6)}
+                for name, (tokens, cost) in attributed
+            ],
+            "no_skill": {"tokens": round(summary.unattributed[0]), "cost_usd": round(summary.unattributed[1], 6)},
+            "total": {"tokens": round(summary.api_total[0]), "cost_usd": round(float(summary.api_total[1]), 6)},
+        },
+        "overhead": None if overhead is None else _overhead_json(overhead),
+        "sessions": _sessions_json(summary, limit or tr.DEFAULT_SESSION_LIMIT),
+        "names_recovered": {
+            "redacted": len(redacted),
+            "recovered": sum(recovered.values()),
+            "by_source": {source: recovered[source] for source in NAME_SOURCES if recovered[source]},
+            "not_recovered": len(redacted) - sum(recovered.values()),
+        },
+        "plugin_only": sum(a.plugin_only for a in summary.activations),
+        "unpriced_models": [{"model": model_label(model), "requests": n} for model, n in sorted(unpriced.items())],
+        "unreadable_lines": unreadable,
+        "unreadable_transcript_lines": unreadable_transcripts,
+        "symlinked_transcripts": symlinked_transcripts,
+    }
+
+
+def build_json(
+    capture: Path, project_filter: ProjectFilter | None, project_dir: Path | None, limit: int | None = None
+) -> dict[str, Any]:
+    """The whole `--skills` view as one JSON-ready document (see `to_json`)."""
+    events = load_events(capture, project_filter)
+    recover_names(events, project_dir)
+    overhead = skill_overhead(events) if events.native_skills else None
+    return to_json(
+        summarize(events),
+        overhead,
+        limit,
+        unreadable=events.unreadable,
+        unreadable_transcripts=events.unreadable_transcripts,
+        symlinked_transcripts=events.symlinked_transcripts,
+    )

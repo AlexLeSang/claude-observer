@@ -45,12 +45,14 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_tool_report as tr
 import agent_usage_report as aur
 import project_groups as pg
 import quota_latest as ql
 import quota_readings as qr
 import transcript_iterator as ti
 from model_prices import usage_tokens
+from safe_name import MAX_NAME_CHARS, printable_line
 
 UTC = timezone.utc
 WEEK = timedelta(days=7)
@@ -61,7 +63,7 @@ PATTERN_SECONDS = (
     1.0  # one --sprint-pattern search over one description may take this long, each description has its own
 )
 MAX_DESCRIPTION = 500  # a dispatch description is read up to here when matching a label
-MAX_KEY = 80  # a label, role or session name is cut here for display
+MAX_KEY = MAX_NAME_CHARS  # a label, role or session name is cut here for display, as every report cuts a name
 # The backtest result printed beside the linear pace line (openspec change add-quota-latest-and-forecast, design D4):
 # 37 backtested five-hour windows, no method beat "no growth" (the current percent held to the reset).
 BACKTEST_WINDOWS = 37
@@ -87,8 +89,7 @@ class ReportError(Exception):
 
 def _clean(text: str) -> str:
     """Printable, single-line, bounded: a role or description comes from a file that may be hostile."""
-    flat = "".join(c if c.isprintable() else "?" for c in text)
-    return flat[:MAX_KEY]
+    return printable_line(text)[:MAX_KEY]
 
 
 def _now() -> datetime:
@@ -757,7 +758,9 @@ def _parse_flag_time(raw: str | None, flag: str) -> datetime | None:
     if raw is None:
         return None
     try:
-        return qr.parse_time(raw)  # no zone means UTC, as the days are grouped by UTC; `aur` would read it as local
+        return qr.parse_time(
+            raw
+        )  # no zone means UTC, as the days are grouped by UTC (`aur.parse_timestamp` reads it the same way)
     except qr.ReadingError:
         raise ReportError(f"{flag} is not a valid ISO-8601 timestamp") from None
 
@@ -826,8 +829,12 @@ def run(args: argparse.Namespace) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    tr.reset_rejected()
     try:
         print(run(args))
+        note = tr.rejected_note("transcripts")
+        if note:
+            print(note, file=sys.stderr if args.json else sys.stdout)  # off stdout, so the JSON stays parseable
     except (ReportError, pg.ProjectsFileError) as exc:
         print(f"quota_report: {exc}", file=sys.stderr)
         return 1

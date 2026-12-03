@@ -1,5 +1,7 @@
 # claude-observer
 
+<img src="assets/logo.svg" alt="usage-observer logo: an eye whose iris is a usage ring" width="96">
+
 `usage-observer` is a Claude Code plugin that records what your sessions spend (models, tokens, cost,
 context fill, tools, subagents, skills, plugins) as names, sizes and counts, into a file inside your own
 project. It then turns that file into reports that help you decide how to use Claude well: which models,
@@ -35,7 +37,7 @@ Without a ref, `marketplace add` follows the repository's default branch, `stabl
 versions only (`main` is development). To pin a release or pick a branch, add a ref after `#`:
 
 ```bash
-claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.7.0
+claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.8.0
 ```
 
 Update with `claude plugin update usage-observer@usage-observer`, then `/reload-plugins`.
@@ -50,13 +52,17 @@ ls -l logs/agent-telemetry.mod.jsonl     # mode -rw------- (0600), in the main c
 ```
 
 If nothing appears, `claude --debug` logs every skipped hook, and the plugin shows a toast when writing
-fails or no Python is found. See "Limits" for sessions that never capture.
+fails or no Python is found. See "Where the plugin does not run" for sessions that never capture.
 
 ### The `/observer` pane
 
 In a session, `/observer` opens a pane with two tabs. *This session* shows this session's tokens by model, cache hit
 rate, cost, context fill, subagents and most used tools. *Project* shows the tool report over this project's
 capture and a usage report over this project's session transcripts.
+
+<img src="assets/observer-pane.png" alt="The /observer pane's Project tab over a synthetic capture: tool calls, context cost and permission decisions per tool, then usage by role, model family and dispatch shape" width="640">
+
+*The Project tab over the synthetic capture of the examples below; every number is invented.*
 
 ### The status line (cache line)
 
@@ -78,7 +84,8 @@ cache main 1h, 59m left, cold $1.00 | sub1 5m, 2:10 left
 - The lifetime (5 minutes or 1 hour) is read again after every step from the end of the session transcript, because
   it can drop from 1 hour to 5 minutes mid-session. The line never shows more time than there is: an unknown
   lifetime counts as 5 minutes (`5m?`, with the words `lifetime unknown: 5m assumed`), and while a cache is on
-  5 minutes and you are at or past a plan limit it says `past plan limit: 5m cache`. Before the first request it reads `cache: no request yet`.
+  5 minutes and you are at or past a plan limit it says `past plan limit: 5m cache`. A reason sits on the cache it comes from: main's right after main, a subagent's
+  in brackets after that subagent (or after `+N more` when it is folded there). Before the first request it reads `cache: no request yet`.
 - The text is built from fixed words, the labels `main` and `sub1`, `sub2`, ..., and numbers; no prompt text, path,
   id or model name reaches it. It only observes: it never pings, never calls the network and never stops a
   subagent.
@@ -144,12 +151,103 @@ machine (`scripts/quota_latest.py` prints that reading with its age). For the fi
 line, "at this pace you reach N% at reset / 100% at HH:MM UTC", labelled as arithmetic and not a prediction, with the
 backtest result printed beside it: on 37 five-hour windows no method beat assuming no growth, and this pace overshot.
 
-The same views are flags of `python3 -B <plugin root>/scripts/agent_telemetry.py report` (`--sessions`, `--prompts`, `--friction`; `--json` applies to `--friction` and `--prompts` only, `report --sessions --json` exits 2).
+The same views are flags of `python3 -B <plugin root>/scripts/agent_telemetry.py report` (`--sessions`, `--prompts`, `--friction`; `--json` applies to `--plugins`, `--subagents`, `--skills`, `--sessions`, `--friction`, `--prompts`, `--iterations` and `--unused` only; `--sessions --json` must be the only view given, and `--tickets --json` and `--digest --json` exit 2).
 
 `personas` is an older name of `subagents` and gives the same output. The first output line names the capture each number came from. A line saying `--all-projects reads every
 project's data in the capture` only means no project label was found, so the whole file is read; the file is
 already this project's own. Every view takes `--limit N` for the rows per list. Each view measures cost, not
 outcome: a cheaper model is not a better one.
+
+### Example output
+
+Every number below is invented: the outputs come from the real report commands run over a synthetic capture of seven
+made-up sessions in a made-up project (`demo-app`), with made-up plugins. The first line of each names the capture it
+read.
+
+`sessions`, the first block (the legend, decision hints and cache misses follow it in the real output):
+
+<!-- example: sessions -->
+```text
+source: logs/agent-telemetry.mod.jsonl view: --sessions
+project filter: demo-app -- kept 78 by label, 142 by session; dropped 0
+Per-session summary (one row per session, most recent first; 2 older sessions not shown, raise --limit; total covers every session)
+  session   started           reqs  iters  sub    cost     tokens  cache%  side%  side$%  hook$%  peak  compact  models                effort
+  sess-d07  2026-10-07 09:41    10     10    2   $1.30    247,400   84.2%     0%      0%    0.0%   21%        0  sonnet-5-5,haiku-4-5  medium
+  sess-d06  2026-10-06 16:02     6      6    0   $0.17    158,900   81.9%     0%      0%    0.0%   18%        0  haiku-4-5             low
+  sess-d05  2026-10-05 15:22     9      9    2   $4.40    187,000   83.2%     0%      0%    0.0%   17%        0  opus-5-5,sonnet-5-5   high
+  sess-d04  2026-10-05 10:02     9      9    0   $1.25    290,200   84.3%     0%      0%    0.0%   26%        0  sonnet-5-5            medium
+  sess-d03  2026-10-04 08:16    17     17    3   $3.25    498,200   79.8%     0%      0%    0.0%   27%        1  sonnet-5-5,haiku-4-5  medium
+  -------------------------------------------------------------------------------------------------------------------------------------------
+  total     7 sessions          78     78   16  $18.21  2,027,500   83.0%     0%      0%    0.0%     -        1
+```
+
+`plugins`, the cost comparison (the real output also lists every loaded plugin, its hooks and its skills):
+
+<!-- example: plugins -->
+```text
+source: logs/agent-telemetry.mod.jsonl view: --plugins
+project filter: demo-app -- kept 78 by label, 145 by session; dropped 0
+
+Session cost with and without each plugin (mean per session)
+plugin                              with  without     tok_with  tok_without  usd_with  usd_without
+--------------------------------------------------------------------------------------------------
+demo-formatter                         7        0            -            -         -            -
+demo-linter                            4        3      332,750      232,167      3.87         0.91
+demo-notes                             4        3      324,100      243,700      1.97         3.44
+A correlation, not the plugin's own cost: sessions differ in length and task. A group needs 3 sessions or the means show -.
+```
+
+`fixed-context`, the first block (then the system prompt sections, context blocks and the largest tool
+descriptions):
+
+<!-- example: fixed-context -->
+```text
+source: logs/agent-telemetry.mod.jsonl view: --fixed-context
+project filter: demo-app -- kept 62 by label, 127 by session; dropped 0
+Fixed context per session (most recent first; 2 older sessions not shown, raise --limit)
+  session   started           system  context   tools  attach   fixed   ~tok  input  fixed%
+  sess-d07  2026-10-07 09:40   6,300    2,200   7,300       0  15,800  3,950  4,400     90%
+  sess-d06  2026-10-06 16:00   5,900    2,200  10,300       0  18,400  4,600  5,600     82%
+  sess-d05  2026-10-05 15:20   5,500    2,200   9,000       0  16,700  4,175  3,100    135%
+  sess-d04  2026-10-05 10:00   5,700    2,200  11,800       0  19,700  4,925  6,100     81%
+  sess-d03  2026-10-04 08:15   5,800    2,200  11,000       0  19,000  4,750  4,600    103%
+  Sizes are characters, about four per token. tools = listed tool descriptions (deferred ones left out);
+  attach = main-loop attachments before its first request ended; fixed = system + context + tools + attach;
+  ~tok = fixed / 4; input = the first request's input tokens (fresh + cache read + cache creation);
+  fixed% = ~tok over input
+```
+
+`digest`, whole:
+
+<!-- example: digest -->
+```text
+project filter: demo-app -- kept 156 by label, 284 by session; dropped 0
+# Usage digest: 2026-10-01 00:00 UTC to 2026-10-08 00:00 UTC
+
+Generated <time of the run>.
+
+## Totals
+
+- Sessions: 7; model requests: 78 (78 loop, 0 side)
+- Cost: $18.21; tokens: 2,027,500; cache read share: 83.0%
+- Side requests: 0% of requests, 0% of cost
+- Models (loop requests): `sonnet-5-5`, `haiku-4-5`, `opus-5-5`; effort: `medium`, `high`, `low`
+- Compactions: 1
+
+## Costliest sessions (top 5 of 7)
+
+| session | started | cost | tokens | cache | models | effort |
+| --- | --- | --- | --- | --- | --- | --- |
+| `sess-d02` | 2026-10-02 13:33 | $4.62 | 296,700 | 84% | `opus-5-5`, `sonnet-5-5`, `haiku-4-5` | `high` |
+| `sess-d05` | 2026-10-05 15:22 | $4.40 | 187,000 | 83% | `opus-5-5`, `sonnet-5-5` | `high` |
+| `sess-d03` | 2026-10-04 08:16 | $3.25 | 498,200 | 80% | `sonnet-5-5`, `haiku-4-5` | `medium` |
+| `sess-d01` | 2026-10-01 09:01 | $3.22 | 349,100 | 85% | `sonnet-5-5`, `haiku-4-5` | `high` |
+| `sess-d07` | 2026-10-07 09:41 | $1.30 | 247,400 | 84% | `sonnet-5-5`, `haiku-4-5` | `medium` |
+
+## Worth a look
+
+- `sess-d03`: compacted 1 time
+```
 
 ## Bug reports and the doctor
 
@@ -238,10 +336,65 @@ happy with every line. The `--keep` flag leaves the scrubbed, unprojected workin
   and identify your work even though they are not content. Treat the capture as private, and read anything
   you share.
 
+### Collected and never collected
+
+By the plugin's own records (one JSON line each, in the project's `logs/agent-telemetry.mod.jsonl`):
+
+| Item | Collected? | Where it is stored |
+| --- | --- | --- |
+| Session id, start and end, Claude Code version, model, interactive flag, surface | yes | capture |
+| Model requests: model, effort, token counts by type, stop reason, tool names, thinking length | yes | capture |
+| Tool calls: tool name, ids, duration, error and denied flags, input and result sizes | yes | capture |
+| Skill name and subagent type of a call | yes, cleaned and capped at 64 characters | capture |
+| MCP server name of a tool (the part of `mcp__<server>__<tool>` between the underscores) | yes, as the tool name gives it: not cleaned and not capped | capture |
+| A plugin skill file the plugin's own skill read (relative name) and the report view it ran | yes, name only | capture |
+| Subagent dispatch: shape, type, provider, models, prompt and description sizes, a task number when the description starts with one | yes | capture |
+| Context, system prompt sections and attachments: names and sizes | yes | capture |
+| Compactions: trigger, size before and after, usage | yes | capture |
+| Context fill, cost, rate-limit percentages and reset times | yes | capture; the newest rate-limit reading also in `~/.claude/observer/quota-latest.json` |
+| Enabled plugin ids, loaded plugin names, versions and the events they hook | yes | capture |
+| Time spent in hook chains per event and tool | yes, sums only | capture |
+| Origin kind of each submitted prompt | yes, kind only | capture |
+| Claude Code's own OpenTelemetry events | yes, minus the dropped names | capture |
+| Prompt text, tool input, tool output, in the plugin's own records | never | not stored |
+| A subagent's prompt or description | never (size and task number only) | not stored |
+| A hook's command or output | never | not stored |
+| Account email, ids, organization id, repository owner, name and URL | never | dropped by name, in the plugin and again in the appender |
+| File contents, the plugin's install directory | never | not stored |
+| Anything sent over a network | never | no network call exists |
+| An OpenTelemetry attribute under a name the plugin does not drop | possible | capture |
+
 The full list of recorded attributes and what the plugin calls in Claude Code is in
 [`plugin/README.md`](plugin/README.md).
 
-## Limits
+## Limitations and non-goals
+
+**Limitations** (what the plugin cannot do or cannot promise):
+
+- **It measures cost, not outcome.** A cheaper model is not a better one; no view says which answer was right.
+- **The scrub is a filter by attribute name, not a guarantee.** An attribute under a name the plugin does not know
+  is kept, and the names you chose (session ids, plugin, skill and subagent names) stay in the capture.
+- **Estimates can be partial.** A request without a cost is left out and a note says how many; read the figure as "at least". The
+  `skills` view prices from a static price table; a model missing from it stays unpriced.
+- **The quota pace line is arithmetic, not a forecast.** On the 37 five-hour windows tested, no method beat
+  assuming no growth.
+- **Records not yet flushed are lost if the session is killed.** Records are buffered in memory (the newest 2,000)
+  and written every 5 seconds and at session end.
+- **Some sessions capture nothing:** cloud sessions, Desktop WSL sessions, claude.ai chat, and any machine without
+  Python 3.10 or newer (see "Where the plugin does not run").
+- **Platforms:** Linux first. macOS and Windows are not tested.
+- **One machine, one project at a time.** The capture lives in each project's own `logs/`; nothing combines
+  machines or teammates.
+
+**Non-goals** (things it will not do):
+
+- It does not send anything off your machine: no network call, no telemetry about the plugin's own use.
+- It does not record prompt text, tool input or tool output in the plugin's own records. The mirrored OpenTelemetry events are filtered by attribute name only: an attribute under a name the plugin does not know is kept.
+- It does not alter an event or a result: every hook passes the event on unchanged. It does do work around a call, and a session end waits for the final write to finish (at least 200 ms allowed); the delay is not measured here.
+- It does not judge outcomes, rank people, or tell you to switch models or effort.
+- It is not a billing record. Cost comes from Claude Code's own per-request figure.
+
+### Where the plugin does not run
 
 - **claude.ai chat** runs no plugin hooks, so nothing is captured there. Only the `usage-reflection` skill
   applies, and it has no capture to read: it can explain report output you paste in, not produce a report.
@@ -253,7 +406,6 @@ The full list of recorded attributes and what the plugin calls in Claude Code is
   plugin never loads: no capture, no toast.
 - **VS Code extension, `claude -p`, the SDK:** hooks run and the capture is written, but the `/observer` pane
   is not drawn.
-- **Platforms:** Linux first. macOS and Windows are not tested.
 - **Organisation policy:** if your organisation restricts which marketplaces or plugins may be installed, an
   administrator has to allow `usage-observer` first; a plugin that never loads cannot say so.
 
@@ -281,6 +433,8 @@ and effort, with all data kept in the project's own `logs/`.
   (Anthropic): a point-in-time HTML report from transcripts.
 - [Claude-Code-Usage-Monitor](https://github.com/Maciek-roboblog/Claude-Code-Usage-Monitor): a live monitor of
   the 5-hour window.
+- [codeburn](https://github.com/getagentseal/codeburn) and
+  [Splunk token-meter](https://github.com/splunk/token-meter): local tools for cost across several coding agents (codeburn's desktop and menu bar apps send anonymous telemetry by default; its CLI sends nothing).
 - [claude-code-otel](https://github.com/ColeMurray/claude-code-otel),
   [Dash0](https://github.com/dash0hq/dash0-agent-plugin) and
   [Opik](https://github.com/comet-ml/opik-claude-code-plugin): send traces or metrics to an observability

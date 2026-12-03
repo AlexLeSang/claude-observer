@@ -1,0 +1,47 @@
+name: Feature request
+description: A report, view or behaviour you would like the usage-observer plugin to have
+title: "[feature] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do not paste your capture, a transcript, a prompt or a file path.
+
+        The plugin records names, sizes and counts only, makes no network call, and every report measures cost,
+        not outcome. A request that needs it to record prompt text, tool input or output, or to send data off the
+        machine will not be accepted.
+  - type: textarea
+    id: decision
+    attributes:
+      label: The decision you are trying to make
+      description: What would you do differently if you had this? For example "choose between two models for a kind of work".
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you would like
+      description: The view, number or behaviour, in your own words. Use invented values in any example.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do today instead
+      description: Another tool, a hand-made calculation, or nothing.
+    validations:
+      required: false
+  - type: dropdown
+    id: found-via
+    attributes:
+      label: How did you find this?
+      description: Which route brought you to the plugin. It helps the maintainer see what reaches people; nothing is collected automatically.
+      options:
+        - Searching or browsing GitHub
+        - A link, post or article
+        - A plugin directory or marketplace listing
+        - A colleague or a friend
+        - Claude Code itself suggested it
+        - Other (say so in "What you would like")
+    validations:
+      required: false

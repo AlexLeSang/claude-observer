@@ -34,10 +34,11 @@ import dataclasses
 import json
 import math
 import os
-import stat
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from safe_name import clean_name
+from regular_file import _open_below as _open_below  # noqa: PLC0414 - explicit re-export, tests reach it here
+from regular_file import open_regular as open_regular  # noqa: PLC0414 - explicit re-export, the shared opener
+from safe_name import MAX_NAME_CHARS, clean_name, printable_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -49,44 +50,13 @@ TranscriptKind = Literal["main", "subagent"]
 META_MAX_BYTES = 64 * 1024
 
 
-def _open_below(root: Path, path: Path) -> int:
-    """A read-only fd for `path`, a file under `root`, opened one component at a time from `root` with
-    O_NOFOLLOW at each step (`dir_fd`), so a directory swapped for a symlink after discovery is refused, not
-    followed. `root` itself may be a link: it is the caller's own choice. Raises OSError (ELOOP, ENOTDIR,
-    ENOENT) for a link or a missing part, ValueError for a `path` that is not strictly under `root`."""
-    parts = path.relative_to(root).parts
-    if not parts or ".." in parts:
-        raise ValueError("not under the root")
-    cloexec = getattr(os, "O_CLOEXEC", 0)
-    held = os.open(root, os.O_RDONLY | os.O_DIRECTORY | cloexec)
-    try:
-        for part in parts[:-1]:
-            step = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | cloexec, dir_fd=held)
-            os.close(held)
-            held = step
-        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | cloexec, dir_fd=held)
-    finally:
-        os.close(held)
-
-
-def open_regular(path: Path, root: Path | None = None) -> int | None:
-    """A read-only fd for a regular, non-symlink file, else None. Never blocks on a FIFO.
-
-    O_NOFOLLOW covers only the last component. With `root` (the project directory a transcript was found
-    under), no component below it may be a link either: the walk is made from `root` with `dir_fd`, so a parent
-    directory swapped for a symlink between discovery and this open is refused too. Without `root` a symlinked
-    parent is followed (the caller named the path and it holds no trusted base)."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK) if root is None else _open_below(root, path)
-    except (OSError, ValueError):
+def _meta_model(value: object) -> str | None:
+    """The `.meta.json` model as one printable line of at most `MAX_NAME_CHARS` characters, or None when it is
+    not a string or holds nothing printable. A refused character is replaced by `?`, not dropped, so an id
+    spelled with one (a trailing newline, a zero-width space) is never read as the real id and priced."""
+    if not isinstance(value, str) or clean_name(value) is None:
         return None
-    try:
-        if stat.S_ISREG(os.fstat(fd).st_mode):
-            return fd
-    except OSError:
-        pass  # fstat failed: close the descriptor and refuse the file below
-    os.close(fd)
-    return None
+    return printable_line(value[:MAX_NAME_CHARS]).strip() or None
 
 
 def read_meta(path: Path, root: Path | None = None) -> dict[str, Any]:
@@ -157,18 +127,34 @@ class ToolResultEvent:
 TranscriptEvent = AssistantMessageEvent | ToolUseEvent | ToolResultEvent
 
 
-def discover_transcripts(project_dir: Path, *, skip_links: bool = True) -> tuple[TranscriptContext, ...]:
+class _LinkCount(Protocol):
+    """What `discover_transcripts` adds to: `agent_tool_report.Skipped` (the reports' own counter) is one."""
+
+    links: int
+
+
+def _count_link(skipped: _LinkCount | None, count: int = 1) -> None:
+    if skipped is not None:
+        skipped.links += count
+
+
+def discover_transcripts(
+    project_dir: Path, *, skip_links: bool = True, skipped: _LinkCount | None = None
+) -> tuple[TranscriptContext, ...]:
     """Every main-session `<uuid>.jsonl` directly under `project_dir`, plus
     every `<uuid>/subagents/agent-*.jsonl` (paired with its `.meta.json`,
     when present). A symlinked transcript, session directory or `subagents` directory is left out and a symlinked
     `.meta.json` is ignored. `skip_links=False` lists the links too, for a caller (the quota
-    reports) that counts them as skipped itself; reading one through `read_jsonl` still yields nothing."""
+    reports) that counts them as skipped itself; reading one through `read_jsonl` still yields nothing.
+    A report that does not list them passes `skipped`: each transcript left out for a link (itself, its session
+    directory or its `subagents` directory) is counted once in `skipped.links`, so the report can say so."""
     contexts: list[TranscriptContext] = []
     if not project_dir.is_dir():
         return ()
 
     for path in sorted(project_dir.glob("*.jsonl")):
         if skip_links and path.is_symlink():
+            _count_link(skipped)
             continue
         session_id = path.stem
         contexts.append(
@@ -184,15 +170,19 @@ def discover_transcripts(project_dir: Path, *, skip_links: bool = True) -> tuple
 
     for subagents_dir in sorted(project_dir.glob("*/subagents")):
         if skip_links and (subagents_dir.parent.is_symlink() or subagents_dir.is_symlink()):
+            _count_link(skipped, len(list(subagents_dir.glob("agent-*.jsonl"))))
             continue
         session_id = subagents_dir.parent.name
         for path in sorted(subagents_dir.glob("agent-*.jsonl")):
             if skip_links and path.is_symlink():
+                _count_link(skipped)
                 continue
             meta_path = path.with_suffix("").with_suffix(".meta.json")
             meta = read_meta(meta_path, project_dir)
             agent_type = clean_name(meta.get("agentType"))  # hostile text: cleaned for every report
-            meta_model = meta.get("model")
+            meta_model = _meta_model(
+                meta.get("model")
+            )  # hostile text, or not a string at all: cleaned for every report
             contexts.append(
                 TranscriptContext(
                     transcript_path=path,
@@ -206,32 +196,58 @@ def discover_transcripts(project_dir: Path, *, skip_links: bool = True) -> tuple
     return tuple(contexts)
 
 
-def read_jsonl(path: Path, root: Path | None = None) -> Iterator[dict[str, object]]:
-    """The JSON objects of a JSONL file. A symlink or a non-regular file (a FIFO, a device) reads as empty, and
-    so does a file under a symlinked directory when `root` (a `TranscriptContext.root`) is given. Lines and total
-    size are not capped here: dropping a long line would silently change every report's totals."""
+class _LineCount(Protocol):
+    """What `read_jsonl` adds to: `agent_tool_report.Skipped` (the reports' own counter) is one."""
+
+    lines: int
+
+
+def jsonl_records(lines: Iterable[str], skipped: _LineCount | None = None) -> Iterator[dict[str, object]]:
+    """The JSON objects among the text `lines` of a JSONL file: the one place a transcript line is parsed.
+
+    A UTF-8 byte-order mark before the first line is dropped (a file saved by a Windows editor has one). A blank
+    line is nothing. Any other line that is not a JSON object is counted in `skipped.lines` and left out: a torn
+    last line (a crash mid-write), a stray byte, a number past Python's integer-digit limit (`ValueError`), JSON
+    nested past the recursion limit (`RecursionError`), a bare array or number."""
+    first = True
+    for line in lines:
+        if first:
+            line = line.removeprefix("\ufeff")
+            first = False
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except (ValueError, RecursionError):  # invalid or too deeply nested JSON
+            parsed = None
+        if isinstance(parsed, dict):
+            yield parsed
+        elif skipped is not None:
+            skipped.lines += 1
+
+
+def read_jsonl(path: Path, root: Path | None = None, skipped: _LineCount | None = None) -> Iterator[dict[str, object]]:
+    """The JSON objects of a JSONL file (see `jsonl_records` for what is dropped and counted in `skipped`). A
+    symlink or a non-regular file (a FIFO, a device) reads as empty, and so does a file under a symlinked
+    directory when `root` (a `TranscriptContext.root`) is given. Lines and total size are not capped here:
+    dropping a long line would silently change every report's totals."""
     fd = open_regular(path, root)
     if fd is None:
         return
     try:
         with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    parsed = json.loads(line)
-                except (ValueError, RecursionError):  # invalid or too deeply nested JSON
-                    continue
-                if isinstance(parsed, dict):
-                    yield parsed
+            yield from jsonl_records(fh, skipped)
     except OSError:
+        if skipped is not None:
+            skipped.lines += 1  # the rest of the file could not be read: one unreadable line, said in the footer
         return
 
 
 def _collect_records(
     transcript_path: Path,
     root: Path | None = None,
+    skipped: _LineCount | None = None,
 ) -> tuple[dict[str, list[dict[str, object]]], list[str], list[dict[str, object]]]:
     """One pass over the raw JSONL: every raw line seen for each assistant
     message (by id, in first-seen order, each id's own lines kept in file
@@ -240,7 +256,7 @@ def _collect_records(
     assistant_order: list[str] = []
     tool_results: list[dict[str, object]] = []
 
-    for record in read_jsonl(transcript_path, root):
+    for record in read_jsonl(transcript_path, root, skipped):
         if record.get("type") == "assistant":
             message = record.get("message")
             if not isinstance(message, dict):
@@ -380,14 +396,14 @@ def _tool_result_events(context: TranscriptContext, tool_results: list[dict[str,
         )
 
 
-def iter_events(context: TranscriptContext) -> Iterator[TranscriptEvent]:
+def iter_events(context: TranscriptContext, skipped: _LineCount | None = None) -> Iterator[TranscriptEvent]:
     """Parses one transcript file, deduplicating assistant messages by id
     (merging every line's content blocks per id, see the module docstring),
     and yields one `AssistantMessageEvent` per deduplicated message, one
     `ToolUseEvent` per merged `tool_use` content block within it, and one
     `ToolResultEvent` per `tool_result` content block -- in that order,
-    across the deduplicated messages."""
-    records_by_id, assistant_order, tool_results = _collect_records(context.transcript_path, context.root)
+    across the deduplicated messages. A line that is not a JSON object is counted in `skipped.lines`."""
+    records_by_id, assistant_order, tool_results = _collect_records(context.transcript_path, context.root, skipped)
     yield from _assistant_message_events(context, records_by_id, assistant_order)
     yield from _tool_result_events(context, tool_results)
 
@@ -474,15 +490,17 @@ def dedupe_across_files(
 def stream_owned_across_files(
     contexts: Sequence[TranscriptContext],
     usable: Callable[[AssistantMessageEvent], bool] | None = None,
+    skipped: _LineCount | None = None,
 ) -> Iterator[tuple[TranscriptContext, tuple[AssistantMessageEvent, ...]]]:
     """`dedupe_across_files` over files read twice instead of held at once: a first pass keeps only
     the key -> owner table, a second yields each file's owned events. Peak memory is one file's
     events plus the table. The same files, in order. A file that changes between the passes may
-    lose or repeat a response in this one run; the next run reads it settled."""
+    lose or repeat a response in this one run; the next run reads it settled. `skipped` counts the unreadable
+    lines of the second pass only, so a line is counted once, not once per pass."""
     owners = claim_owners((_assistant_events(context) for context in contexts), usable)
     for index, context in enumerate(contexts):
-        yield context, _owned(_assistant_events(context), index, owners)
+        yield context, _owned(_assistant_events(context, skipped), index, owners)
 
 
-def _assistant_events(context: TranscriptContext) -> Iterator[AssistantMessageEvent]:
-    return (event for event in iter_events(context) if isinstance(event, AssistantMessageEvent))
+def _assistant_events(context: TranscriptContext, skipped: _LineCount | None = None) -> Iterator[AssistantMessageEvent]:
+    return (event for event in iter_events(context, skipped) if isinstance(event, AssistantMessageEvent))

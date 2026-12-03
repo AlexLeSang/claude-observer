@@ -27,7 +27,6 @@ import hashlib
 import json
 import re
 import sys
-import unicodedata
 from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,6 +35,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_plugin_report as pr
 import agent_tool_report as tr
 import transcript_iterator as ti
+from agent_iteration_report import links_note, unreadable_note
+from safe_name import printable_line
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -54,7 +55,6 @@ FIX_MIN_EXECUTIONS = 2  # design D2: "fails every execution" is 100% of at least
 TABLE_LIMIT = 10
 NAME_WIDTH = 64
 NONE = "(none)"
-UNPRINTABLE = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 DATE = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})")
 
 
@@ -62,7 +62,7 @@ def clean(value: object) -> str:
     """A name safe to print in a table row: lone surrogates, control and format characters (newlines, escapes,
     bidi marks) become '?', and the text is capped at `NAME_WIDTH` characters."""
     text = tr.encodable(str(value))
-    text = "".join("?" if unicodedata.category(ch) in UNPRINTABLE else ch for ch in text)
+    text = printable_line(text)
     return text if len(text) <= NAME_WIDTH else text[: NAME_WIDTH - 1] + "…"
 
 
@@ -228,6 +228,7 @@ class Transcripts:
     torn_ends: int = 0  # files whose last non-blank line was not a JSON object (a torn write, cut before the marker)
     unreadable_files: int = 0  # transcript files that could not be opened or read to the end: not counted in `files`
     unreadable_plugins: int = 0  # installed plugins whose hooks.json could not be read
+    symlinked: int = 0  # transcripts left out because they are symbolic links
     seen: set[str] = dataclasses.field(default_factory=set)  # sessions with a transcript file
     runs: dict[str, int] = dataclasses.field(default_factory=lambda: defaultdict(int))  # session -> failed runs
     sources: dict[tuple[str, str | None, str], Source] = dataclasses.field(default_factory=lambda: defaultdict(Source))
@@ -316,8 +317,9 @@ def read_transcripts(dirs: Sequence[Path], local: pr.LocalPlugins) -> Transcript
     """Count the failed hook runs of every transcript under `dirs` (subagent transcripts count for their session)."""
     data = Transcripts()
     declared, data.unreadable_plugins = pr.declared_commands(local)
+    links = tr.Skipped()
     for directory in dirs:
-        for context in ti.discover_transcripts(directory):
+        for context in ti.discover_transcripts(directory, skipped=links):
             failed_before = data.unreadable_files
             for attachment in attachments(context.transcript_path, data, context.root):
                 kind, plugin = owner_of(declared, attachment)
@@ -328,6 +330,7 @@ def read_transcripts(dirs: Sequence[Path], local: pr.LocalPlugins) -> Transcript
             if data.unreadable_files == failed_before:  # an unreadable file says nothing about its session
                 data.files += 1
                 data.seen.add(context.session_id)
+    data.symlinked = links.links
     return data
 
 
@@ -374,6 +377,7 @@ def transcript_report(data: Friction, found: Transcripts | None) -> dict[str, An
         "unreadable_files": found.unreadable_files,
         "torn_ends": found.torn_ends,
         "unreadable_plugins": found.unreadable_plugins,
+        "symlinked_transcripts": found.symlinked,
         "agreement": agreement(data, found) if found.files else None,
         "sources": rows,
     }
@@ -481,15 +485,23 @@ def table(headers: list[str], rows: list[list[str]]) -> list[str]:
 SOURCE_LABELS = {KIND_NONE: pr.NOT_A_PLUGIN, KIND_AMBIGUOUS: pr.AMBIGUOUS}
 
 
-def transcript_lines(found: dict[str, Any], mirror_failing: int) -> list[str]:
-    """The transcript attribution lines; empty when no transcript was read and the mirror saw no failure."""
+def _left_out_notes(found: dict[str, Any]) -> list[str]:
+    """The notes for transcript files that could not be read and for symlinked transcripts: left out either way."""
     notes = []
     if found["unreadable_files"]:
         notes.append(f"{found['unreadable_files']} transcript file(s) could not be read and are left out")
+    if found["symlinked_transcripts"]:
+        notes.append(links_note(found["symlinked_transcripts"]))
+    return notes
+
+
+def transcript_lines(found: dict[str, Any], mirror_failing: int) -> list[str]:
+    """The transcript attribution lines; empty when no transcript was read and the mirror saw no failure."""
+    notes = _left_out_notes(found)
     if not found["files"]:
         head = (
             ["", "Transcripts: none found for this project, so failing hooks are not attributed to a plugin."]
-            if mirror_failing or found["unreadable_files"]
+            if mirror_failing or found["unreadable_files"] or found["symlinked_transcripts"]
             else []
         )
         return [*head, "note: " + "; ".join(notes) + "."] if notes else head
@@ -539,7 +551,7 @@ def format_report(report: dict[str, Any], limit: int = TABLE_LIMIT) -> str:
     if scope["duplicate_lines"]:
         notes.append(f"{scope['duplicate_lines']} byte-identical capture line(s) counted once")
     if scope["skipped_lines"]:
-        notes.append(f"{scope['skipped_lines']} capture line(s) were not JSON objects and were left out")
+        notes.append(unreadable_note(scope["skipped_lines"]))
     if scope["events_without_session"]:
         notes.append(f"{scope['events_without_session']} event(s) without a session id were left out")
     if scope["unreadable_error_counts"]:

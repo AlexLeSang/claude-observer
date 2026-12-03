@@ -417,6 +417,12 @@ def _read_small(path: Path) -> bytes | None:
         os.close(fd)
 
 
+REFUSED_GIT_TEXT = (
+    "git refuses this repository as owned by another user, so there is no ignore check: after checking who owns it, "
+    "trust it with `git config --global --add safe.directory <repository path>`"
+)
+
+
 def _locate(capture: Path, deadline: float) -> tuple[Path, bytes] | Result:
     """The work tree top and the capture's path in it (relative, `/`-separated bytes), or the `git-ignore`
     result that says why there is no ignore check."""
@@ -429,8 +435,9 @@ def _locate(capture: Path, deadline: float) -> tuple[Path, bytes] | Result:
     missing_parts = capture.parent.relative_to(anchor[0]).parts if capture.parent.is_relative_to(anchor[0]) else ()
     full = anchor[0].resolve().joinpath(*missing_parts, capture.name)
     ran = ce.git(anchor[0].resolve(), ["rev-parse", "--show-toplevel"], deadline)
-    if ran is None:
-        return Result("git-ignore", "unknown", "git did not answer (missing, too slow or out of time)")
+    if ran is None or ce.refused(ran):  # git's own refusal says nothing about a work tree: the cure is `safe.directory`
+        text = "git did not answer (missing, too slow or out of time)" if ran is None else REFUSED_GIT_TEXT
+        return Result("git-ignore", "unknown", text)
     top_out = ran.stdout.removesuffix(b"\n")
     if ran.returncode != 0 or not top_out:
         return Result("git-ignore", "info", "the capture is not in a git work tree: no ignore check")
@@ -525,7 +532,7 @@ def _content_figures(printed: str) -> tuple[dict[str, int], int] | None:
         totals = body["totals"]
         figures = {name: totals[name] for name in ("lines", "removable", "serialized", "unparseable", "identity")}
         files = len(body["files"])
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, RecursionError, KeyError, TypeError):
         return None
     if not all(type(v) is int for v in figures.values()):
         return None
@@ -575,21 +582,153 @@ def check_alert_calibration(capture: Path, now: float | None = None) -> Result:
             f"the capture was too big to read in the {ALERT_CALIBRATION_SECONDS:g} s time budget",
         )
     count = len(history.agents)
-    if aac.calibration_tracked(capture):
+    left_out = "".join(f"; {line}" for line in aac.skipped_lines(history))  # counts only, as the script prints them
+    tracking = aac.calibration_tracking(capture)
+    if tracking == "refused":
+        # git will not look in a repository another user owns: the cure is `safe.directory`, not `git rm --cached`.
+        return Result("alert-calibration", "warn", f"{count} past subagents; {aac.REFUSED_HINT}{left_out}")
+    if tracking != "no":
         # The mod ignores a calibration file git tracks (a cloned repository could set the limits), so say why.
-        return Result("alert-calibration", "warn", f"{count} past subagents; {aac.TRACKED_HINT}")
+        return Result("alert-calibration", "warn", f"{count} past subagents; {aac.TRACKED_HINT}{left_out}")
     cal = aac.read_calibration(capture)
     hint = aac.calibration_hint(count, cal, moment)
     if hint is not None:
-        return Result("alert-calibration", "info", f"{count} past subagents; {hint}")
+        return Result("alert-calibration", "info", f"{count} past subagents; {hint}{left_out}")
     if cal is None:
-        return Result("alert-calibration", "ok", f"{count} past subagents; no calibration, none needed yet")
+        return Result("alert-calibration", "ok", f"{count} past subagents; no calibration, none needed yet{left_out}")
     days = aac.age_days(cal, moment)  # the one age rule, not a copy
     return Result(
         "alert-calibration",
         "ok",
-        f"{count} past subagents; calibration {days} days old, made on {cal.agents} subagents",
+        f"{count} past subagents; calibration {days} days old, made on {cal.agents} subagents{left_out}",
     )
+
+
+# ---- install scopes ---------------------------------------------------------------------------------------------
+
+_PLUGIN_KEY = re.compile(r"usage-observer@[A-Za-z0-9._-]{1,64}", re.ASCII)
+_SCOPES = ("user", "project", "local")
+_PLAIN_VERSION = re.compile(r"([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,4})", re.ASCII)
+
+
+def claude_config_dir() -> Path:
+    """Claude Code's user config directory: CLAUDE_CONFIG_DIR, else ~/.claude."""
+    given = os.environ.get("CLAUDE_CONFIG_DIR")
+    return Path(given) if given else Path.home() / ".claude"
+
+
+def _plain_version(value: object) -> tuple[int, int, int] | None:
+    match = _PLAIN_VERSION.fullmatch(value) if isinstance(value, str) else None
+    return None if match is None else (int(match[1]), int(match[2]), int(match[3]))
+
+
+def running_plugin_version(root: Path | None = None) -> str | None:
+    """The version in the manifest of the copy this script runs from (`root` is the plugin directory)."""
+    base = root if root is not None else Path(__file__).resolve().parent.parent
+    raw = _read_small(base / ".claude-plugin" / "plugin.json")
+    try:
+        version = json.loads(raw)["version"] if raw is not None else None
+    except (ValueError, RecursionError, KeyError, TypeError):
+        return None
+    return version if _plain_version(version) is not None else None
+
+
+def _same_dir(left: object, right: Path) -> bool:
+    if not isinstance(left, str) or not left:
+        return False
+    try:
+        return os.path.realpath(left) == os.path.realpath(right)
+    except (OSError, ValueError):
+        return False
+
+
+def _scope_entries(plugins: dict[str, object], project: Path) -> tuple[list[tuple[str, str, object]], int]:
+    """((plugin key, scope, version) for each user-scope entry and each project or local entry of this project, how many
+    items of a usage-observer key are of a shape this check does not know: not an object, or a scope it does not list)."""
+    found: list[tuple[str, str, object]] = []
+    odd = 0
+    for key, value in plugins.items():
+        if not _PLUGIN_KEY.fullmatch(key):
+            continue
+        for item in value if isinstance(value, list) else [value]:
+            if not isinstance(item, dict) or item.get("scope") not in _SCOPES:
+                odd += 1
+                continue
+            if item["scope"] != "user" and not _same_dir(item.get("projectPath"), project):
+                continue
+            found.append((key, item["scope"], item.get("version")))
+    return found, odd
+
+
+def _record_missing(path: Path) -> bool:
+    """True when the install record is not there (or its directory is not): nothing installed through this config
+    directory. Anything else that stops a read (a directory, a FIFO, no permission) leaves it unreadable."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _installed_scopes(config: Path, project: Path) -> list[tuple[str, str, object]] | Result:
+    """The scope entries of the install record, or the `install-scopes` result that says why there are none."""
+    name = "install-scopes"
+    record = config / "plugins" / "installed_plugins.json"
+    raw = _read_small(record)
+    if raw is None:
+        if _record_missing(record):
+            return Result(name, "info", "no install record found (a --plugin-dir run, or not installed by Claude Code)")
+        return Result(name, "unknown", "the install record could not be read")
+    try:
+        plugins = json.loads(raw)["plugins"]
+    except (ValueError, RecursionError, KeyError, TypeError):
+        plugins = None
+    if not isinstance(plugins, dict):
+        return Result(name, "unknown", "the install record could not be read")
+    entries, odd = _scope_entries(plugins, project)
+    if not entries and odd:
+        return Result(name, "unknown", "the install record holds usage-observer in a shape this check does not know")
+    if not entries:
+        return Result(name, "info", "no scope holds usage-observer for this project")
+    return entries
+
+
+def check_install_scopes(config: Path, project: Path, running: str | None) -> list[Result]:
+    """Every scope that holds usage-observer for `project`, with its version; a warning when they differ or one is
+    older than the running install, with the fix command per scope. The doctor prints those commands and never runs one."""
+    name = "install-scopes"
+    found = _installed_scopes(config, project)
+    if isinstance(found, Result):
+        return [found]
+    entries = found
+    parsed = [_plain_version(version) for _key, _scope, version in entries]
+    readable = [v for v in parsed if v is not None]
+    now = _plain_version(running)
+    older = now is not None and any(v < now for v in readable)
+    differ = len(set(readable)) > 1
+    warn = older or differ
+    results = []
+    for (key, scope, _version), version in zip(entries, parsed, strict=True):
+        line = f"{scope} scope: " + (".".join(map(str, version)) if version else "an unreadable version")
+        if warn:
+            line += f"; to fix, run: claude plugin update {key} --scope {scope}"
+            line += f" (or claude plugin uninstall {key} --scope {scope})"
+        level = "unknown" if version is None else "warn" if now is not None and version < now else "info"
+        results.append(Result("install-scope", level, line))
+    if warn:
+        why = "are older than the running install" if older else "differ between scopes"
+        results.append(
+            Result(
+                name, "warn", f"the copies {why} (running {running or 'unknown'}); the doctor does not run the fixes"
+            )
+        )
+    elif len(readable) < len(parsed):
+        results.append(Result(name, "unknown", "a version could not be read"))
+    else:
+        results.append(Result(name, "ok", f"{len(entries)} scope(s) hold usage-observer, all at one version"))
+    return results
 
 
 # ---- running ---------------------------------------------------------------------------------------------------
@@ -605,7 +744,10 @@ def _guard(name: str, check: Callable[[], list[Result] | Result]) -> list[Result
 
 
 def run_checks(
-    capture: Path, home: Path, run: Callable[[list[str], float], tuple[int, str] | None] = _probe
+    capture: Path,
+    home: Path,
+    run: Callable[[list[str], float], tuple[int, str] | None] = _probe,
+    config: Path | None = None,
 ) -> list[Result]:
     results: list[Result] = []
     results += _guard("claude-code", lambda: check_claude_version(run, capture))
@@ -615,6 +757,8 @@ def run_checks(
     results += _guard("session", lambda: check_session(capture))
     results += _guard("content", lambda: check_content(capture))
     results += _guard("alert-calibration", lambda: check_alert_calibration(capture))
+    if config is not None:
+        results += _guard("install-scopes", lambda: check_install_scopes(config, home, running_plugin_version()))
     return results
 
 
@@ -734,7 +878,7 @@ def main(argv: list[str] | None = None, *, run: Callable[[list[str], float], tup
     home = project_home(Path.cwd())
     capture: Path = args.capture if args.capture is not None else default_plugin_capture()
     shown = shown_path(capture, home)
-    results = run_checks(capture, home, run)
+    results = run_checks(capture, home, run, claude_config_dir())
     extra, excerpt = excerpt_result(capture, home, args, results)
     results.extend(extra)
     code = exit_code(results)

@@ -29,6 +29,7 @@ import errno
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -38,7 +39,7 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import excerpt_project as ep
 import scrub_capture as sc
@@ -111,6 +112,16 @@ def make_private_dir(home: Path, prefix: str) -> Path:
     path = Path(tempfile.mkdtemp(prefix=prefix))
     try:
         info = os.lstat(path)
+        if (
+            os.name == "posix"
+            and stat.S_ISDIR(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_mode & 0o700 != 0o700
+        ):
+            # mkdtemp asks for 0700 and the umask takes bits off: a strict one (0377) leaves 0400, a directory we cannot
+            # use. Only missing owner bits are put back; a directory that is open to others is still refused below.
+            path.chmod(0o700)
+            info = os.lstat(path)
         if not stat.S_ISDIR(info.st_mode):
             raise ExcerptRefused("fail", "the temporary directory is not a directory")  # noqa: TRY301 - the except below cleans up and re-raises
         if os.name == "posix" and (stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.getuid()):
@@ -278,21 +289,55 @@ def _write_new(dir_fd: int, name: str, data: bytes) -> None:
         0o600,
         dir_fd=dir_fd,
     )
+    sc._make_private(fd)  # noqa: SLF001 - the umask may have cut the mode the open asked for
     with os.fdopen(fd, "wb") as handle:
         handle.write(data)
         handle.flush()
         os.fsync(handle.fileno())
 
 
-def _check_copy(path: Path) -> None:
-    """The scrubbed copy must still be one regular file of ours with mode 0600 (a scrub replaces it)."""
-    info = os.lstat(path)
+def _open_copy(name: str, dir_fd: int) -> BinaryIO:
+    """The copy opened by name in the held work directory, never through a link, and only if it is a regular file (a
+    FIFO would otherwise block the open). A swapped directory name cannot lead this anywhere else."""
+    fd = os.open(
+        name,
+        os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        dir_fd=dir_fd,
+    )
+    return os.fdopen(fd, "rb")
+
+
+def _identity(info: os.stat_result) -> tuple[int, ...]:
+    """What makes the copy this file as it was checked: device, inode, mode, size, modification time and status-change
+    time (an in-place rewrite that restores the mtime still moves the ctime, and so does a swap and restore)."""
+    return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _check_copy(name: str, dir_fd: int) -> tuple[int, ...]:
+    """The scrubbed copy must still be one regular file of ours with mode 0600 (a scrub replaces it); looked at through
+    the work directory's descriptor, as the file the descriptor's directory holds. Returns its identity, which the
+    read must find again."""
+    try:
+        handle = _open_copy(name, dir_fd)
+    except OSError:  # missing, a link (ELOOP) or anything else we cannot open
+        raise ExcerptRefused("fail", "the copy is not a private regular file") from None
+    with handle:
+        info = os.fstat(handle.fileno())
     if not stat.S_ISREG(info.st_mode) or (os.name == "posix" and stat.S_IMODE(info.st_mode) != 0o600):
         raise ExcerptRefused("fail", "the copy is not a private regular file")
+    return _identity(info)
 
 
-def _read_copy(path: Path) -> list[bytes]:
-    with path.open("rb") as handle:
+def _read_copy(name: str, dir_fd: int, checked: tuple[int, ...]) -> list[bytes]:
+    """The copy's lines, read only if the name still holds the file `_check_copy` saw (the name inside the held
+    directory can change between the two opens)."""
+    try:
+        handle = _open_copy(name, dir_fd)
+    except OSError:  # a link now (ELOOP), a directory, gone
+        raise ExcerptRefused("fail", "the copy is not a private regular file") from None
+    with handle:
+        if _identity(os.fstat(handle.fileno())) != checked:
+            raise ExcerptRefused("fail", "the copy is not the file that was checked, so no excerpt")
         data = handle.read(MAX_COPY_BYTES + 2 * READ_CHUNK)
     lines = data.split(b"\n")
     if lines and lines[-1] == b"":
@@ -377,34 +422,53 @@ def render(
     return text
 
 
-def write_excerpt(dest: Path, text: str) -> None:
+def write_excerpt(dest: Path, text: str, *, parent_fd: int | None = None) -> None:
     """Write `text` to `dest` (0600) through a temporary file in the same directory, then link it into place: an
-    existing `dest`, a link or a directory included, is never replaced."""
-    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=".doctor-excerpt-")
-    tmp = Path(tmp_name)
+    existing `dest`, a link or a directory included, is never replaced. Every step goes through one descriptor for
+    the directory (`parent_fd`, or `dest`'s directory opened once here), so a directory swapped for a link midway
+    cannot send the temporary file and the link to different places."""
+    own_fd = parent_fd is None
+    if parent_fd is None:
+        parent_fd = os.open(dest.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
+        _write_through(parent_fd, dest.name, text)
+        with contextlib.suppress(OSError):
+            os.fsync(parent_fd)
+    finally:
+        if own_fd:
+            os.close(parent_fd)
+
+
+def _write_through(parent_fd: int, name: str, text: str) -> None:
+    tmp_name = f".doctor-excerpt-{secrets.token_hex(8)}"
+    fd = os.open(
+        tmp_name,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+        dir_fd=parent_fd,
+    )
+    try:
+        sc._make_private(fd)  # noqa: SLF001 - the umask may have cut the mode the open asked for
         with os.fdopen(fd, "wb") as handle:
             handle.write(text.encode("ascii"))
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            os.link(tmp, dest)
+            os.link(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
         except FileExistsError:
             raise ExcerptRefused("fail", "the output file exists: the doctor never overwrites a file") from None
         except OSError as error:
             if error.errno not in (errno.EPERM, errno.ENOTSUP, errno.EXDEV, errno.EMLINK, errno.ENOSYS):
                 raise
-            if os.path.lexists(dest):  # no hard links here: a check and a rename, which a race can beat
+            try:  # no hard links here: a check and a rename, which a race can beat
+                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                os.rename(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            else:
                 raise ExcerptRefused("fail", "the output file exists: the doctor never overwrites a file") from None
-            tmp.rename(dest)
     finally:
-        tmp.unlink(missing_ok=True)
-    with contextlib.suppress(OSError):
-        dir_fd = os.open(dest.parent, os.O_RDONLY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name, dir_fd=parent_fd)
 
 
 # ---- signals ----------------------------------------------------------------------------------------------------
@@ -454,6 +518,7 @@ class _Run:
     work: Path | None = None
     work_fd: int | None = None
     out_dir: Path | None = None
+    out_fd: int | None = None
     done: bool = False
 
     def guard(self) -> None:
@@ -464,7 +529,7 @@ class _Run:
 def _scrub_copy(run: _Run, copy: Path) -> Any:
     """Scrub the copy in place; the scrub's result, or a refusal."""
     try:
-        (result,) = sc.scrub_files([copy])
+        (result,) = sc.scrub_files([copy], dir_fd=run.work_fd)
     except Exception as error:  # any scrub failure: no excerpt, the type name only
         raise ExcerptRefused("fail", f"the scrub of the copy failed ({type(error).__name__})") from None
     run.guard()
@@ -473,9 +538,26 @@ def _scrub_copy(run: _Run, copy: Path) -> Any:
     return result
 
 
-def _project_copy(copy: Path, lines: int) -> ep.Projection:
+PROC_FDS = Path("/proc/self/fd")
+
+
+def _held_copy(work_fd: int, copy: Path) -> Path:
+    """The path the content check reads the copy by. Where `/proc/self/fd` is a directory (Linux) that is the held work
+    directory's own descriptor, which no swap of the work directory's name can redirect; elsewhere, or if the entry
+    does not lead to the held directory, it is the copy's path, and the `run.guard()` after the check is the net."""
+    through = PROC_FDS / str(work_fd)
     try:
-        return ep.project_lines(_read_copy(copy), min(max(lines, 1), ep.MAX_KEEP))
+        held, found = os.fstat(work_fd), through.stat()
+    except OSError:
+        return copy
+    if (held.st_dev, held.st_ino) != (found.st_dev, found.st_ino):
+        return copy
+    return through / COPY_NAME
+
+
+def _project_copy(work_fd: int, lines: int, checked: tuple[int, ...]) -> ep.Projection:
+    try:
+        return ep.project_lines(_read_copy(COPY_NAME, work_fd, checked), min(max(lines, 1), ep.MAX_KEEP))
     except ep.ProjectionRefused:  # the net: a key or a string outside the allowlist, so no excerpt at all
         raise ExcerptRefused("fail", "the projection's own check refused a record, so no excerpt") from None
 
@@ -483,6 +565,7 @@ def _project_copy(copy: Path, lines: int) -> ep.Projection:
 def _destination(run: _Run, home: Path, out: Path | None) -> Path:
     if out is None:
         run.out_dir = make_private_dir(home, OUT_PREFIX)
+        run.out_fd = open_work_dir(run.out_dir)
         return run.out_dir / EXCERPT_NAME
     return Path(os.path.abspath(out))  # noqa: PTH100 - abspath, unlike resolve, does not follow a link
 
@@ -490,7 +573,10 @@ def _destination(run: _Run, home: Path, out: Path | None) -> Path:
 def _clean_up(run: _Run, keep: bool) -> None:
     """The `finally` of `build_excerpt`: remove what the run made (a kept work directory stays after a success)."""
     if not run.done:
-        _remove_tree(run.out_dir)
+        if run.out_fd is not None and run.out_dir is not None:
+            _remove_work(run.out_dir, run.out_fd)  # through the descriptor: a swapped name is never followed
+        else:
+            _remove_tree(run.out_dir)
     left = False
     if run.work_fd is not None and run.work is not None:
         if not (run.done and keep):
@@ -498,6 +584,8 @@ def _clean_up(run: _Run, keep: bool) -> None:
         os.close(run.work_fd)
     elif not (run.done and keep):
         left = not _remove_tree(run.work)
+    if run.out_fd is not None:
+        os.close(run.out_fd)
     if left:
         _report_left(run.done, run.out_dir)
 
@@ -522,7 +610,7 @@ def build_excerpt(
     with _exit_on_signals():
         try:
             run.work = make_private_dir(home, WORK_PREFIX)
-            run.work_fd = open_work_dir(run.work)
+            work_fd = run.work_fd = open_work_dir(run.work)
             copy = run.work / COPY_NAME
             data = read_tail(capture, on_read)
             copied = data.count(b"\n")
@@ -531,14 +619,15 @@ def build_excerpt(
             _write_new(run.work_fd, COPY_NAME, data)
             run.guard()
             result = _scrub_copy(run, copy)
-            _check_copy(copy)
-            verdict = content_check(copy)
+            checked = _check_copy(COPY_NAME, work_fd)
+            verdict = content_check(_held_copy(work_fd, copy))
             run.guard()
             if verdict.level != "ok":
                 raise ExcerptRefused(
                     "fail", f"the content check of the scrubbed copy was not clean ({verdict.level}), so no excerpt"
                 )
-            projection = _project_copy(copy, lines)
+            projection = _project_copy(work_fd, lines, checked)
+            run.guard()  # the name must still lead to the directory we read (it is shown to the user with --keep)
             text = render(
                 projection,
                 sc.describe(COPY_NAME, result),
@@ -548,7 +637,14 @@ def build_excerpt(
                 sys.platform,
             )
             dest = _destination(run, home, out)
-            write_excerpt(dest, text)
+            if run.out_fd is None:
+                write_excerpt(dest, text)
+            else:
+                write_excerpt(dest, text, parent_fd=run.out_fd)  # into the directory we made, whatever its name now is
+                if not same_dir(dest.parent, run.out_fd):  # the name no longer leads there: do not point the user at it
+                    raise ExcerptRefused(
+                        "fail", "the output directory was replaced while the doctor ran, so no excerpt"
+                    )
             run.done = True
             note = (
                 f"{copied} lines copied, {result.blanked} blanked by the scrub; dropped whole: otel {projection.otel}, "

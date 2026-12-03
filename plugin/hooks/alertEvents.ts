@@ -12,7 +12,7 @@
 
 import type { On } from 'claude-code'
 import type { Feed } from './feed'
-import { AlertTracker, FiredMarks, MAX_CALIBRATION_BYTES, MAX_ID_CHARS, TIME_CHECK_MS, defaultLimits, parseCalibration, type Limits } from './alerts'
+import { AlertTracker, FiredMarks, MAX_CALIBRATION_BYTES, MAX_ID_CHARS, defaultLimits, parseCalibration, type Limits } from './alerts'
 
 export const SWITCH_KEY = 'usage-observer.subagentAlerts'
 // $.store is shared by every session on the machine and holds 4 MiB in all: one key per session, and an
@@ -39,7 +39,6 @@ export type AlertCtx = {
   marks: FiredMarks
   marksLoaded: Promise<void> | undefined
   current: Slot | undefined
-  lastCheck: number
   lastPane: string | undefined
   isTicking: boolean
   seenRequests: string[]
@@ -63,7 +62,6 @@ export function makeAlertCtx(options: Readonly<Record<string, unknown>>, nowMs: 
     marks: new FiredMarks(),
     marksLoaded: undefined,
     current: undefined,
-    lastCheck: 0,
     lastPane: undefined,
     isTicking: false,
     seenRequests: [],
@@ -159,7 +157,6 @@ async function refreshPane($: Feed, ctx: AlertCtx, slot: Slot) {
 async function evaluate($: Feed, ctx: AlertCtx, slot: Slot, only?: string) {
   if (ctx.isEnabled) {
     const at = ctx.nowMs()
-    ctx.lastCheck = at
     for (const firing of slot.tracker.due(ctx.limits, at, only)) {
       try {
         $.ui.log(firing.text)
@@ -232,14 +229,14 @@ export async function telemetry($: Feed, ctx: AlertCtx, e: { to?: unknown; event
   }
 }
 
-// The flush timer's tick: checks the time alert at most every TIME_CHECK_MS and keeps the pane lines current.
+// The flush timer's tick: checks the time alert on every tick (an overdue one fires within one tick, 5 s) and keeps the pane lines current.
 export async function tick($: Feed, ctx: AlertCtx) {
   if (ctx.isTicking) return
   ctx.isTicking = true
   try {
     const slot = ctx.current
     if (slot === undefined || !ctx.isEnabled || !slot.tracker.hasOpenRun()) return
-    if (ctx.nowMs() - ctx.lastCheck >= TIME_CHECK_MS) await evaluate($, ctx, slot)
+    if (slot.tracker.hasTimeOverdue(ctx.limits, ctx.nowMs())) await evaluate($, ctx, slot)
     else await refreshPane($, ctx, slot)
   } catch {
     // Observation only.
@@ -251,8 +248,8 @@ export async function tick($: Feed, ctx: AlertCtx) {
 // True when git lists alert-calibration.json of `dir` in its index: a file a cloned repository ships, which the
 // user never agreed to (a tiny size limit or a huge one would set or silence the alerts), so it is not read
 // (same question as capture_exclude.tracked_warning's, with the repository's `core.fsmonitor` off).
-// Git missing, refused, timed out or not a repository (its failures) is "not tracked": the project is then the
-// user's own, as resolveHome treats it.
+// Git missing, failing or not a repository is "not tracked": the project is then the user's own, as resolveHome
+// treats it. A git that times out, and one that refuses the repository as another user's, count as tracked.
 //
 // The engine's `process.run` can add variables to the child's environment but not remove one, so `env -u` clears
 // the ones that choose a repository or change how a pathspec reads (`GIT_LITERAL_PATHSPECS=1` makes the
@@ -261,6 +258,9 @@ export async function tick($: Feed, ctx: AlertCtx) {
 // plugin/scripts/capture_paths.py; a test in the repository keeps them equal. `GIT_CEILING_DIRECTORIES` stays set,
 // as resolveHome honours it. (`env` missing
 // is a failure, so "not tracked", like git missing.)
+// GIT_ALTERNATE_OBJECT_DIRECTORIES and GIT_NAMESPACE are listed although neither can change these answers
+// (measured: no object is read, and the namespace only prefixes refs); they stay as belt and braces, in step
+// with capture_paths.py.
 export const GIT_REPO_ENV: readonly string[] = [
   'GIT_DIR',
   'GIT_COMMON_DIR',
@@ -275,28 +275,89 @@ export const GIT_REPO_ENV: readonly string[] = [
   'GIT_ICASE_PATHSPECS',
 ]
 
-export function trackedArgv(): string[] {
-  return [
-    'env',
-    ...GIT_REPO_ENV.flatMap(name => ['-u', name]),
-    'git',
-    '-c',
-    'core.fsmonitor=false',
-    'ls-files',
-    '-z',
-    '--', `:(literal,icase)${CALIBRATION_FILE}`,
-  ]
+// `LC_ALL=C` so that a refusal reads in English (see `isRefusedRepo`).
+function gitArgv(...gitArgs: string[]): string[] {
+  return ['env', ...GIT_REPO_ENV.flatMap(name => ['-u', name]), 'LC_ALL=C', 'git', '-c', 'core.fsmonitor=false', ...gitArgs]
 }
 
-async function isGitTracked($: Feed, dir: string): Promise<boolean> {
+// The question whether the repository ignores letter case (`core.ignorecase`).
+export function caseArgv(): string[] {
+  return gitArgv('config', '--type=bool', 'core.ignorecase')
+}
+
+// The listing question. A repository cloned on a case-insensitive file system lists `Alert-Calibration.json` for
+// the file the user sees as `alert-calibration.json`, so the match ignores case (`icase`) unless the repository
+// says it is case-sensitive: there a differently cased name is another file.
+export function trackedArgv(isCaseSensitive = false): string[] {
+  return gitArgv('ls-files', '-z', '--', `:(literal${isCaseSensitive ? '' : ',icase'})${CALIBRATION_FILE}`)
+}
+
+// Git exits 128 both for "not a repository" and for a repository another user owns ("dubious ownership"): the
+// second says nothing about what that repository tracks, so it counts as tracked (fail closed).
+function isRefusedRepo(ran: { exitCode: number; stderr?: unknown }): boolean {
+  return ran.exitCode === 128 && typeof ran.stderr === 'string' && ran.stderr.includes('dubious ownership')
+}
+
+// The engine rejects `process.run` with "aborted: still running after <n>ms" when the timeout passes; git
+// missing or refusing to start rejects with another message. Only a hang is "git did not say".
+function isTimeout(error: unknown): boolean {
+  return error instanceof Error && /still running after \d+ ?ms/.test(error.message)
+}
+
+// Only a plain `false`, or no setting (exit 1: git reads it as false), is case-sensitive; any other answer or a
+// failure keeps the case-blind match, the safe side. The repository's word is not the file system's, though: a
+// linked worktree or a copied checkout on a case-blind directory keeps `core.ignorecase` unset. So the directory
+// is asked too: when the upper-cased name answers a stat with the same kind, size and modification time as the
+// file itself, the directory cannot tell case variants apart and the case-blind match stays. A stat that answers
+// with different facts is another real file (the directory tells the cases apart); one that cannot be compared
+// (the own file gone, a field missing) keeps `icase`. The Python side (capture_exclude._directory_ignores_case)
+// asks `samefile` on the same cases; this name is a fixed ASCII one, so only its `stat` pair is probed here.
+async function isCaseSensitive($: Feed, dir: string): Promise<boolean> {
   try {
-    const ran = await $.process.run(
-      trackedArgv(),
-      { cwd: dir, timeoutMs: GIT_TIMEOUT_MS },
-    )
-    return ran.exitCode === 0 && typeof ran.stdout === 'string' && ran.stdout.length > 0
+    const ran = await $.process.run(caseArgv(), { cwd: dir, timeoutMs: GIT_TIMEOUT_MS })
+    if (!(ran.exitCode === 1 || (ran.exitCode === 0 && typeof ran.stdout === 'string' && ran.stdout.trim() === 'false'))) return false
   } catch {
     return false
+  }
+  type S = { kind?: unknown; size?: unknown; mtimeMs?: unknown }
+  const same = (a: S, b: S) => Object.is(a.kind, b.kind) && Object.is(a.size, b.size) && Object.is(a.mtimeMs, b.mtimeMs)
+  let before: S | undefined
+  let upper: S
+  try {
+    before = await $.fs.stat(`${dir}/${CALIBRATION_FILE}`)
+  } catch {
+    before = undefined
+  }
+  try {
+    upper = await $.fs.stat(`${dir}/${CALIBRATION_FILE.toUpperCase()}`)
+  } catch {
+    return true
+  }
+  // The own file is read on both sides of the upper-cased stat: a save in between changes it, and a changed
+  // file proves nothing about the directory (it would look like another file).
+  let own: S
+  try {
+    own = await $.fs.stat(`${dir}/${CALIBRATION_FILE}`)
+  } catch {
+    return false
+  }
+  if (before === undefined) return false
+  return same(before, own) && !same(own, upper)
+}
+
+// Fails closed on a git that hangs (its timeout) and on a repository git refuses as another user's; fails open
+// on git missing or any other failure (the Python side, capture_exclude.is_tracked, answers the same).
+async function isGitTracked($: Feed, dir: string): Promise<boolean> {
+  try {
+    const caseSensitive = await isCaseSensitive($, dir)
+    const ran = await $.process.run(
+      trackedArgv(caseSensitive),
+      { cwd: dir, timeoutMs: GIT_TIMEOUT_MS },
+    )
+    if (isRefusedRepo(ran)) return true
+    return ran.exitCode === 0 && typeof ran.stdout === 'string' && ran.stdout.length > 0
+  } catch (error) {
+    return isTimeout(error)
   }
 }
 

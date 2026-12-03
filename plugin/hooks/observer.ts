@@ -15,6 +15,7 @@ import type { LiveTotals } from '../types'
 import { alertLoadCalibration, alertStepEnd, alertTelemetry, alertTick, alertTurnEnd, alertTurnStart, registerAlerts } from './alertEvents'
 import {
   cacheClockMs,
+  cacheLoadSpend,
   cacheMeasure,
   cacheSessionStart,
   cacheSpawned,
@@ -63,8 +64,9 @@ const FLUSH_MS = 5000
 const HEARTBEAT_PREFIX = 'heartbeat:'
 // Per capture, the ids of the sessions announced and not yet ended, in $.state: a reload resets the
 // module's variables but not $.state, so this keeps it from announcing the same session twice. $.state
-// ends with the process (the reference's "Keep state" table), so a process that crashed leaves no mark
-// for the next one to trust; in $.store, which outlasts it, a stale mark skipped the announce.
+// survives a reload and lasts until the session ends or /clear, /resume or /branch runs (the reference's
+// "Keep state" table); it lives in the engine's memory, so a process that crashed leaves no mark for the
+// next one to trust; in $.store, which outlasts it, a stale mark skipped the announce.
 const ANNOUNCED_KEEP = 20
 const APPEND_TIMEOUT_MS = 10000
 // The appender imports the rest when it loads, so a copy that has lost any of them cannot write.
@@ -77,9 +79,21 @@ const APPENDER_SCRIPTS = [
   'quota_latest.py',
   'instant_util.py',
   'safe_name.py',
+  'regular_file.py',
 ]
 // The appender's one-line notice that git may still list the capture (it could not write .git/info/exclude).
-const GIT_NOTICE = /^mod_capture_append: git-exclude: (.*)$/m
+// Both notice patterns are tested against one line at a time, without the multiline flag: `^` and `$` there also match
+// at CR, U+2028 and U+2029, which would let text after one of them pass for a line of its own.
+// Printable ASCII only, with at least one non-space character: a toast must never carry control characters, bidi
+// overrides, NUL, or an empty or blank message.
+const GIT_NOTICE = /^mod_capture_append: git-exclude: (?! *$)([ -~]+)$/
+// The capture library's own warnings (rotation, pruning, locks) reach stderr on a run that still exits 0.
+const HOUSEKEEPING_NOTICE = /^agent_telemetry: (?! *$)([ -~]+)$/
+// Raw appender stderr shown in the write-failure toast: every UTF-16 unit outside printable ASCII becomes `?`.
+function printable(text: string): string {
+  return text.replace(/[^ -~]/g, '?')
+}
+const MAX_HOUSEKEEPING_TOASTS = 3
 // A machine with no interpreter is probed again this often, not at every flush.
 const REPROBE_MS = 60000
 // All session.end hooks share one short wall-clock bound (1.5 s by default).
@@ -120,9 +134,10 @@ let capturePath: string | undefined
 // One toast per kind of failure and process: a later, different failure must still be shown.
 const warned = new Set<string>()
 let scriptsMissing: string | undefined
-// Whether the flush timer ever fired. The engine answers a refused clock.every with a handle that does
-// nothing, neither throwing nor rejecting, so watchTimer looks for the missing ticks.
-let tickSeen = false
+// The engine answers a refused clock.every with a handle that does nothing, neither throwing nor rejecting,
+// so watchTimer looks for the missing ticks. Each timer has its own mark (see session.start): a timer set
+// again after a reload must not be taken for a running one because an earlier timer ticked.
+type TickMark = { seen: boolean }
 // Flushes run one at a time: the timer's and session.end's must not split a batch between them.
 let flushing: Promise<void> = Promise.resolve()
 let python: readonly string[] | undefined
@@ -325,10 +340,10 @@ function callRefused($: EngineInterface, call: string, cost: string) {
 }
 
 // Two periods and a little over after the timer was set it must have ticked; if not, it was refused.
-async function watchTimer($: EngineInterface) {
+async function watchTimer($: EngineInterface, mark: TickMark) {
   try {
     await $.clock.sleep(2 * FLUSH_MS + 1000)
-    if (!tickSeen) callRefused($, 'clock.every', 'records are written only at session end')
+    if (!mark.seen) callRefused($, 'clock.every', 'records are written only at session end')
   } catch {
     // Observation only: with no clock at all there is nothing to measure with.
   }
@@ -388,6 +403,7 @@ async function flushNow($: EngineInterface, timeoutMs: number, isFinal: boolean,
   const stdin = batch.map(r => JSON.stringify(r)).join('\n') + '\n'
   let error: string | undefined
   let gitNotice: string | undefined
+  let housekeeping: string[] = []
   try {
     const ran = await $.process.run(
       [
@@ -400,8 +416,17 @@ async function flushNow($: EngineInterface, timeoutMs: number, isFinal: boolean,
       ],
       { stdin, timeoutMs: appendMs },
     )
-    if (ran.exitCode !== 0) error = `appender exited ${ran.exitCode}: ${ran.stderr.slice(0, 200)}`
-    else gitNotice = GIT_NOTICE.exec(ran.stderr)?.[1]?.slice(0, 200)
+    if (ran.exitCode !== 0) error = `appender exited ${ran.exitCode}: ${printable(ran.stderr).slice(0, 200)}`
+    else {
+      // Lines split on LF only; one trailing CR (CRLF output) is dropped, any other CR stays and fails the pattern.
+      const lines = ran.stderr.split('\n').map(line => (line.endsWith('\r') ? line.slice(0, -1) : line))
+      gitNotice = lines.map(line => GIT_NOTICE.exec(line)?.[1]).find(text => text !== undefined)?.slice(0, 200)
+      housekeeping = lines
+        .map(line => HOUSEKEEPING_NOTICE.exec(line)?.[1])
+        .filter((text): text is string => text !== undefined)
+        .slice(0, MAX_HOUSEKEEPING_TOASTS)
+        .map(text => text.slice(0, 200))
+    }
   } catch (e) {
     error = `appender did not run: ${String(e).slice(0, 200)}`
   }
@@ -410,6 +435,7 @@ async function flushNow($: EngineInterface, timeoutMs: number, isFinal: boolean,
   await heartbeat($, capturePath, error)
   if (error !== undefined) warnOnce($, 'write', `capture write failed (${error})`)
   if (gitNotice !== undefined) warnOnce($, 'git', `capture may show in git status: ${gitNotice}`)
+  for (const line of housekeeping) warnOnce($, `housekeeping:${line}`, `capture housekeeping: ${line}`)
 }
 
 // A failed run puts its batch back in front of what arrived meanwhile, so the next flush retries
@@ -524,12 +550,13 @@ export const register: Register = (on, options) => {
       // Timers stop when the module reloads, and session.start fires once per load, not after /clear.
       // A refused clock.every is not seen here: the engine logs it and hands back a handle that does
       // nothing, neither throwing nor rejecting (watchTimer notices the missing ticks).
+      const mark: TickMark = { seen: false }
       await $.clock.every(FLUSH_MS, () => {
-        tickSeen = true
+        mark.seen = true
         if (inFlight === 0) void flush($).catch(() => undefined)
         void alertTick(feedOf($)).catch(() => undefined)
       })
-      void watchTimer($)
+      void watchTimer($, mark)
     } catch {
       // Observation only. Any of the setup calls can land here (session.id, session.root, process.run),
       // so the toast names the setup, not one call.
@@ -538,6 +565,12 @@ export const register: Register = (on, options) => {
     try {
       // After the timer, so that a failing check never costs the session its capture.
       if (capturePath !== undefined) await checkInstall($, capturePath)
+    } catch {
+      // Observation only.
+    }
+    try {
+      // The interpreter checkInstall found, so the spend call adds no probe of its own.
+      if (capturePath !== undefined) await cacheLoadSpend(feedOf($), { python, root: $.plugin.root, capture: capturePath, dir: dirOf(capturePath) })
     } catch {
       // Observation only.
     }

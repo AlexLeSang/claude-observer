@@ -46,6 +46,7 @@ from agent_context_fill import (
     agent_of,
     count_compactions,
     event_compaction_of,
+    label_of,
     native_compaction_of,
     peak_of,
     sample_of,
@@ -68,8 +69,8 @@ from agent_iteration_report import (
     unreadable_note,
     with_unreadable,
 )
-from agent_usage_report import parse_timestamp
-from safe_name import clean_name
+from agent_usage_report import first_key, instant_key, parse_timestamp
+from safe_name import clean_name, printable_line
 
 if TYPE_CHECKING:
     from datetime import datetime
@@ -148,6 +149,16 @@ class Capture:
     unreadable: int = 0  # capture lines that were not JSON objects
     mirrored: int = 0  # costed api_request repeats (same request id) dropped
     you_should_know: set[str] = dataclasses.field(default_factory=set)  # sessions whose plugin_set names the plugin
+    # (session, prompt) of every loop request of the whole capture. `filter_window` sets it, so a prompt whose
+    # requests the window cut still counts as having events and its steps are not counted as requests.
+    event_prompt_set: frozenset[tuple[str, str]] | None = None
+
+
+def event_prompts(capture: Capture) -> frozenset[tuple[str, str]] | set[tuple[str, str]]:
+    """The (session, prompt) pairs that have loop requests: their steps are counted from the requests."""
+    if capture.event_prompt_set is not None:
+        return capture.event_prompt_set
+    return {(r.session, r.prompt) for r in capture.requests if r.loop}
 
 
 def api_request_of(attrs: dict[str, Any]) -> Request:
@@ -155,10 +166,10 @@ def api_request_of(attrs: dict[str, Any]) -> Request:
     source = text_of(attrs.get("query_source"), "")
     kind = loop_type(source, attrs.get("agent.name"))
     return Request(
-        session=text_of(attrs.get("session.id")),
-        prompt=text_of(attrs.get("prompt.id")),
+        session=text_of(attrs.get("session.id"), cut=False),
+        prompt=text_of(attrs.get("prompt.id"), cut=False),
         model=text_of(attrs.get("model")),
-        effort=tr.as_str(attrs.get("effort")),
+        effort=label_of(attrs.get("effort")),
         tokens=tokens,  # type: ignore[arg-type]  # built from the four API_TOKEN_KEYS, which mypy sees as a tuple of any length
         cost=tr.as_cost(attrs.get("cost_usd")),
         timestamp=text_of(attrs.get("event.timestamp"), ""),
@@ -181,15 +192,15 @@ def _native_step(record: dict[str, Any]) -> Request:
     tokens = tuple(tr.as_number(usage.get(key)) or 0.0 for key in NATIVE_TOKEN_KEYS)
     agent = agent_of(record.get("agent"))  # as for a native compaction: absent, null, empty, falsy: the main loop
     return Request(
-        session=text_of(record.get("session")),
-        prompt=text_of(record.get("prompt")),
+        session=text_of(record.get("session"), cut=False),
+        prompt=text_of(record.get("prompt"), cut=False),
         model=text_of(record.get("model")),
-        effort=tr.as_str(record.get("effort")),
+        effort=label_of(record.get("effort")),
         tokens=tokens,  # type: ignore[arg-type]  # built from the four API_TOKEN_KEYS, which mypy sees as a tuple of any length
         cost=None,
         timestamp=text_of(record.get("ts"), ""),
         loop=True,
-        stop=tr.as_str(record.get("stop")),
+        stop=label_of(record.get("stop")),
         sub=agent is not None,
         agent=agent,
         subagent=clean_name(record.get("agent_type")) if agent is not None else None,
@@ -221,7 +232,7 @@ def _load_spawn(record: dict[str, Any], project_filter: ProjectFilter | None, ou
 def _load_plugin(record: dict[str, Any], project_filter: ProjectFilter | None, out: Capture) -> None:
     session = record.get("session")
     if isinstance(session, str) and names_you_should_know(record) and _keeps_session(project_filter, session):
-        out.you_should_know.add(text_of(session))
+        out.you_should_know.add(text_of(session, cut=False))
 
 
 def _load_native(record: dict[str, Any], project_filter: ProjectFilter | None, out: Capture) -> None:
@@ -304,7 +315,7 @@ class _WindowCut:
 def _cut_steps(capture: Capture, cut: _WindowCut) -> tuple[list[Request], set[int], set[int]]:
     """The native steps inside the window, the ids of the loop requests kept with their step, and the ids of
     every loop request that has a step."""
-    event_prompts = {(r.session, r.prompt) for r in capture.requests if r.loop}
+    prompts = event_prompts(capture)
     mirrored: dict[tuple[object, ...], deque[Request]] = defaultdict(deque)
     for request in capture.requests:
         if request.loop:
@@ -313,13 +324,17 @@ def _cut_steps(capture: Capture, cut: _WindowCut) -> tuple[list[Request], set[in
     paired: set[int] = set()
     steps: list[Request] = []
     for step in capture.steps:
-        if (step.session, step.prompt) not in event_prompts:
+        if (step.session, step.prompt) not in prompts:
             if cut.keep(step):
                 steps.append(step)
             continue
         candidates = mirrored.get(_match_key(step))
         if not candidates:
-            continue  # the prompt has loop requests: the whole report never counts this step
+            # No request left to pair with: the whole report counts this step (its stop reason), so the
+            # window keeps it on its own time, uncounted since no request mirrors it.
+            if cut.keep(step):
+                steps.append(step)
+            continue
         request = candidates.popleft()
         paired.add(id(request))
         if cut.keep(step, count=True):
@@ -331,7 +346,7 @@ def _cut_steps(capture: Capture, cut: _WindowCut) -> tuple[list[Request], set[in
 def filter_window(capture: Capture, since: datetime | None, until: datetime | None) -> tuple[Capture, int]:
     """The capture cut to requests and native steps stamped within `since`..`until`.
     Both bounds are inclusive, like `agent_usage_report --since/--until`, and
-    naive timestamps count as local time. A request whose timestamp is missing or unparseable
+    naive timestamps count as UTC. A request whose timestamp is missing or unparseable
     cannot be compared, so it is kept; the second return value counts those, so a report can
     say so (requests only: a native step with no usable stamp is kept but not counted, since it
     mirrors a request). Context peaks and compactions are per session and carry no time: they stay.
@@ -339,14 +354,36 @@ def filter_window(capture: Capture, since: datetime | None, until: datetime | No
     A native step and the loop `api_request` that mirrors it (matched on session, prompt, model and
     the four token counts, first come first served; the request carries the cost) are one iteration
     and are windowed as a pair by the step's timestamp (as `--iterations` does). `build_report` counts a prompt's steps only when it has no loop request, so a
-    step of a prompt that has loop requests but pairs with none is never counted and is dropped
-    here too: the windows add up to the whole report."""
+    step of a prompt that has loop requests but pairs with none is never counted as a request; it is kept here
+    on its own stamp, for the stop reasons of `--models`, and `Capture.event_prompt_set` (the prompts of the
+    whole capture) tells the reports not to count it as a request: the windows add up to the whole report."""
     if since is None and until is None:
         return capture, 0
     cut = _WindowCut(since, until)
     steps, kept_pairs, paired = _cut_steps(capture, cut)
     requests = [r for r in capture.requests if (id(r) in kept_pairs if id(r) in paired else cut.keep(r, count=True))]
-    return dataclasses.replace(capture, requests=requests, steps=steps), cut.undated
+    return (
+        dataclasses.replace(
+            capture, requests=requests, steps=steps, event_prompt_set=frozenset(event_prompts(capture))
+        ),
+        cut.undated,
+    )
+
+
+def window_lines(since_raw: str | None, until_raw: str | None, undated: int) -> tuple[list[str], list[str]]:
+    """The lines a windowed `--sessions` or `--models` report prints before and after its table: the window as
+    the operator wrote it, and a note counting the requests kept for want of a usable timestamp.
+    Both are empty when no bound was given."""
+    if since_raw is None and until_raw is None:
+        return [], []
+    bounds = [f"{name} {printable_line(raw)}" for name, raw in (("since", since_raw), ("until", until_raw)) if raw]
+    after = []
+    if undated:
+        after = [
+            "",
+            f"{plural(undated, 'request')} with no usable timestamp kept in the window (they cannot be placed in time)",
+        ]
+    return ["window: " + " ".join(bounds)], after
 
 
 # --- sessions --------------------------------------------------------------------
@@ -461,8 +498,9 @@ class Session:
                 (request.agent_id or "") if request.sub else dh.MAIN_LOOP,
                 read,
                 created,
-                request.cache_5m,
-                request.cache_1h,
+                # whole tokens, as `cache_misses` reads the split: 0.5 is no 5 min write there
+                None if request.cache_5m is None else int(request.cache_5m),
+                None if request.cache_1h is None else int(request.cache_1h),
             )
         )
 
@@ -488,8 +526,8 @@ class Session:
             if request.loop and request.event:
                 self._add_cache_row(request, seconds)
         if request.timestamp:
-            self.first = min(self.first or request.timestamp, request.timestamp)
-            self.last = max(self.last, request.timestamp)
+            self.first = min(self.first or request.timestamp, request.timestamp, key=first_key)
+            self.last = max(self.last, request.timestamp, key=instant_key)
 
 
 @dataclasses.dataclass
@@ -557,8 +595,8 @@ def _miss_compactions(chosen: list[Compaction]) -> dict[str, list[cm.Compaction]
 
 
 def build_report(capture: Capture) -> SessionReport:
-    event_prompts = {(r.session, r.prompt) for r in capture.requests if r.loop}
-    steps = [s for s in capture.steps if (s.session, s.prompt) not in event_prompts]
+    prompts = event_prompts(capture)
+    steps = [s for s in capture.steps if (s.session, s.prompt) not in prompts]
     sessions: dict[str, Session] = {}
     for request in [*capture.requests, *steps]:
         sessions.setdefault(request.session, Session(request.session)).add(request)
@@ -590,7 +628,7 @@ def build_report(capture: Capture) -> SessionReport:
         session.misses = cm.analyse(
             miss_reqs.get(session.session, []), miss_steps.get(session.session, []), miss_compactions[session.session]
         )
-    ordered = sorted(sessions.values(), key=lambda s: (s.last, s.session), reverse=True)
+    ordered = sorted(sessions.values(), key=lambda s: (instant_key(s.last), s.session), reverse=True)
     return SessionReport(ordered, capture.unreadable, capture.mirrored)
 
 
@@ -643,7 +681,8 @@ def _row(session: Session) -> list[str]:
     ]
 
 
-def _total_row(sessions: list[Session]) -> list[str]:
+def _summed(sessions: list[Session]) -> Session:
+    """One session holding the sums of every session: the total row of the text and of the document."""
     total = Session("")
     costed = 0
     for s in sessions:
@@ -653,17 +692,19 @@ def _total_row(sessions: list[Session]) -> list[str]:
         total.side_requests += s.side_requests
         total.cost += s.cost
         total.side_cost += s.side_cost
-        total.hook_requests += s.hook_requests
         total.hook_cost += s.hook_cost
         total.fresh += s.fresh
         total.output += s.output
         total.cache_read += s.cache_read
         total.cache_creation += s.cache_creation
         total.compactions += s.compactions
-        total.subagent_compactions += s.subagent_compactions
         costed += s.requests - s.uncosted
     total.uncosted = total.requests - costed
-    row = _row(total)
+    return total
+
+
+def _total_row(sessions: list[Session]) -> list[str]:
+    row = _row(_summed(sessions))
     row[0], row[1], row[11], row[13], row[14] = "total", plural(len(sessions), "session"), NONE, "", ""
     return row
 
@@ -716,9 +757,7 @@ def _hint_block(sessions: list[Session], shown: list[Session]) -> list[str]:
         *(f"    {HINT_TITLES[key]}: {fired[key]:,}" for key in dh.HINTS),
     ]
     if unknown:
-        out.append(
-            f"  {plural(unknown, 'main-loop gap')} over 5 min with no cache lifetime known (not in the gap hint)"
-        )
+        out.append(f"  {plural(unknown, 'gap')} over 5 min with no cache lifetime known (not in the gap hint)")
     if keyless:
         out.append(f"  {plural(keyless, 'subagent request')} without agent_id left out of the shortfall and gap hints")
     if any(s.native_agent_compactions for s in sessions):
@@ -787,3 +826,141 @@ def format_report(report: SessionReport, limit: int | None = None) -> str:
     if notes:
         blocks.append(["Notes", *notes])
     return "\n\n".join("\n".join(block) for block in blocks)
+
+
+# --- JSON document -----------------------------------------------------------------
+
+
+def _percent(value: float | None, digits: int = 2) -> float | None:
+    return None if value is None else round(value, digits)
+
+
+def _ranked(names: Counter[str]) -> list[dict[str, Any]]:
+    """Models or efforts of loop requests, most used first (ties by name), with their request counts."""
+    return [{"name": name, "requests": count} for name, count in sorted(names.items(), key=lambda i: (-i[1], i[0]))]
+
+
+def _session_json(session: Session) -> dict[str, Any]:
+    return {
+        "session": text_of(session.session, cut=False),
+        "started": session.first or None,
+        "requests": session.requests,
+        "iterations": session.iterations,
+        "subagent_iterations": session.sub_iterations,
+        "cost": round(session.cost, 6) if session.requests > session.uncosted else None,
+        "tokens": round(session.tokens),
+        "cache_percent": _percent(session.cache_percent),
+        "side_request_percent": _percent(session.side_request_share),
+        "side_cost_percent": _percent(session.side_cost_share),
+        "hook_cost_percent": _percent(session.hook_cost_share),
+        "peak_context_percent": _percent(session.peak_context),
+        "compactions": session.compactions,
+        "models": _ranked(session.models),
+        "efforts": _ranked(session.efforts),
+    }
+
+
+def _total_json(sessions: list[Session]) -> dict[str, Any]:
+    """The text's total row: every session, with its own cells left out (started, peak, models, efforts)."""
+    document = _session_json(_summed(sessions))
+    for key in ("session", "started", "peak_context_percent", "models", "efforts"):
+        del document[key]
+    return {"sessions": len(sessions), **document}
+
+
+def _hook_json(sessions: list[Session]) -> list[dict[str, Any]]:
+    by_label: dict[str, list[float]] = {}
+    for s in sessions:
+        if s.hook_requests:
+            row = by_label.setdefault(s.hook_label, [0.0, 0.0])
+            row[0] += s.hook_requests
+            row[1] += s.hook_cost
+    total = sum(s.cost for s in sessions)
+    return [
+        {"label": label, "requests": round(n), "cost": round(cost, 6), "cost_percent": _percent(_share(cost, total))}
+        for label, (n, cost) in sorted(by_label.items(), key=lambda item: (-item[1][0], item[0]))
+    ]
+
+
+def _miss_row_json(row: cm.Row) -> dict[str, Any]:
+    return {
+        "loops": row.loops,
+        "requests": row.requests,
+        "pairs": row.pairs,
+        "misses": len(row.misses),
+        "tokens": row.tokens,
+        "cost": round(float(row.cost), 6),
+        "unpriced_misses": row.unpriced,
+        "expected_rebuilds": row.rebuilds,
+        "by_cause": {cause: {"misses": row.of(cause)[0], "tokens": row.of(cause)[1]} for cause in cm.CAUSES},
+    }
+
+
+def _misses_json(sessions: list[Session], shown: list[Session]) -> dict[str, Any]:
+    total = cm.Analysis()
+    for s in sessions:
+        total.add(s.misses)
+    return {
+        "total": {
+            "headline": _miss_row_json(total.headline),
+            "stepped": _miss_row_json(total.stepped),
+            "not_attributable_requests": total.not_attributable,
+            "gaps_past_lifetime": total.gaps_past_lifetime,
+            "gaps_unknown_lifetime": total.gaps_unknown,
+            "write_split_checked": total.split_checked,
+            "write_split_violations": total.split_violations,
+        },
+        "sessions": [
+            {
+                "session": text_of(s.session, cut=False),
+                "misses": len(s.misses.headline.misses),
+                "tokens": s.misses.headline.tokens,
+                "cost": round(s.misses.headline.cost, 6),
+            }
+            for s in shown
+            if s.misses.headline.misses
+        ],
+    }
+
+
+def _hints_json(sessions: list[Session], shown: list[Session]) -> dict[str, Any]:
+    fired = Counter(key for s in sessions for key in s.hints())
+    return {
+        "sessions": [{"session": text_of(s.session, cut=False), "hints": s.hints()} for s in shown if s.hints()],
+        "fires_on": {key: fired[key] for key in dh.HINTS},
+        "sessions_total": len(sessions),
+        "gaps_unknown_lifetime": sum(s.facts.gaps_unknown for s in sessions),
+        "requests_without_agent_id": sum(s.keyless_rows for s in sessions),
+        "native_subagent_compactions": sum(s.native_agent_compactions for s in sessions),
+    }
+
+
+def report_json(
+    report: SessionReport, limit: int | None = None, window: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """The sessions view as one JSON-ready document: what the text carries, with named fields. A row per session
+    (the newest `limit`, default `DEFAULT_SESSION_LIMIT`, with a not-shown count), the total over every session,
+    the hook-prompt block, the decision hints, the cache misses and the counts of the Notes. Session ids are
+    cleaned and never cut (the text prints the first characters); no value is cut by the document. Null where the
+    text prints `-`. `window` (the `--since`/`--until` as written and the undated count) is carried as given."""
+    sessions = report.sessions
+    shown = sessions[: limit or DEFAULT_SESSION_LIMIT]
+    return {
+        "view": "sessions",
+        "message": None if sessions else "No model requests found.",
+        "window": window,
+        "sessions": {
+            "total": len(sessions),
+            "not_shown": len(sessions) - len(shown),
+            "rows": [_session_json(s) for s in shown],
+        },
+        "total": _total_json(sessions) if sessions else None,
+        "hook_prompts": _hook_json(sessions),
+        "decision_hints": _hints_json(sessions, shown) if sessions else None,
+        "cache_misses": _misses_json(sessions, shown) if sessions else None,
+        "uncosted_requests": report.uncosted,
+        "sessions_without_peak_context": sum(s.peak_context is None for s in sessions),
+        "subagent_compactions": sum(s.subagent_compactions for s in sessions),
+        "unreadable_lines": report.unreadable,
+        "mirrored_requests": report.mirrored,
+    }

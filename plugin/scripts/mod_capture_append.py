@@ -48,6 +48,7 @@ from urllib.parse import unquote
 import agent_telemetry as at
 import capture_exclude
 import quota_latest
+from safe_name import _HIDDEN_RANGES as _SHARED_HIDDEN_RANGES
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -147,6 +148,7 @@ _INVISIBLE_RANGES = (
     (0xFFA0, 0xFFA0),
     (0xFFF0, 0xFFF8),
     (0xE0000, 0xE0FFF),
+    *_SHARED_HIDDEN_RANGES,  # the code points a name drops too (U+2800, the Duployan letters, ...): one list
 )
 
 

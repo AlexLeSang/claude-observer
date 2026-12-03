@@ -38,6 +38,8 @@ from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import transcript_iterator as ti
+from project_groups import worktree_siblings
+from safe_name import agent_label, clean_line, clean_name, printable_line
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
@@ -74,9 +76,11 @@ def capture_lines(capture: Path) -> Iterator[str]:
 
 @dataclasses.dataclass
 class Skipped:
-    """How many non-blank capture lines `capture_records` could not use."""
+    """How many non-blank capture lines `capture_records` could not use, and how many symlinked transcripts
+    `discover_transcripts` left out."""
 
     lines: int = 0
+    links: int = 0
 
 
 def capture_records(capture: Path, skipped: Skipped | None = None) -> Iterator[dict[str, Any]]:
@@ -146,6 +150,18 @@ def reset_rejected() -> None:
     _rejected_fields.clear()
 
 
+def rejected_count() -> int:
+    """How many values `as_number` has refused since the last `reset_rejected()`."""
+    return _rejected
+
+
+def forget_rejected_since(count: int) -> None:
+    """Drops the refusals counted after `rejected_count()` returned `count`: a second pass over a subset of what a
+    first pass read would count its refusals again."""
+    global _rejected  # noqa: PLW0603 - a per-process counter read by the report
+    _rejected = min(_rejected, count)
+
+
 def _count_rejected(owner: object | None, field: str) -> None:
     global _rejected  # noqa: PLW0603 - a per-process counter read by the report
     if owner is not None:
@@ -158,7 +174,7 @@ def _count_rejected(owner: object | None, field: str) -> None:
 
 def rejected_note(source: str = "capture") -> str | None:
     """A footer line for the report if `as_number` refused any value, else None. `source`
-    is what the report read: `capture` (the default) or `transcripts`, so the note blames the
+    is what the report read: `capture` (the default), `captures`, `transcripts` or `transcripts and capture`, so the note blames the
     right file."""
     if not _rejected:
         return None
@@ -173,6 +189,12 @@ def rejected_note(source: str = "capture") -> str | None:
         return (
             f"{_rejected:,} numeric value(s) in the transcripts were negative, not finite or implausibly large "
             "and were left out of every total above; a transcript is corrupt or was edited by something else."
+        )
+    if source == "transcripts and capture":
+        return (
+            f"{_rejected:,} numeric value(s) in the transcripts or the capture were negative, not finite or "
+            "implausibly large and were left out of every total above; a transcript or the capture is corrupt or "
+            "was edited by something else."
         )
     return (
         f"{_rejected:,} numeric value(s) in the capture were negative, not finite or implausibly large "
@@ -267,6 +289,7 @@ class ToolEvents:
     decisions: list[Decision] = dataclasses.field(default_factory=list)
     # prompt.id -> [tokens, cost_usd], summed over that prompt's api_request events.
     prompt_usage: dict[str, list[float]] = dataclasses.field(default_factory=lambda: defaultdict(lambda: [0.0, 0.0]))
+    unreadable: int = 0  # capture lines that were not JSON objects
 
 
 def encodable(text: str) -> str:
@@ -283,11 +306,18 @@ def as_str(value: object) -> str | None:
     return None if value is None else encodable(str(value))
 
 
+def name_of(value: object) -> str:
+    """A tool name, error type, decision, source or tool source as a printable one-line name (`safe_name`),
+    `?` when absent or nothing printable is left. Cleaned where the event is read, so no view prints it raw."""
+    return agent_label(value, "?")
+
+
 def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> ToolEvents:
     """Every tool_result, tool_decision and api_request event in the capture
     that passes `project_filter` (any object with `keep(attrs) -> bool`)."""
     events = ToolEvents()
-    for record in capture_records(capture):
+    skipped = Skipped()
+    for record in capture_records(capture, skipped):
         for name, attrs in iter_log_events(record.get("payload")):
             if name not in (TOOL_RESULT, TOOL_DECISION, API_REQUEST):
                 continue
@@ -296,12 +326,12 @@ def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> T
             if name == TOOL_RESULT:
                 events.calls.append(
                     ToolCall(
-                        tool=str(attrs.get("tool_name") or "?"),
+                        tool=name_of(attrs.get("tool_name")),
                         tool_use_id=as_str(attrs.get("tool_use_id")),
                         session=as_str(attrs.get("session.id")),
                         prompt=as_str(attrs.get("prompt.id")),
                         success=str(attrs.get("success")).lower() == "true",
-                        error_type=as_str(attrs.get("error_type")),
+                        error_type=clean_name(as_str(attrs.get("error_type"))),
                         duration_ms=as_number(attrs.get("duration_ms")),
                         result_bytes=as_number(attrs.get("tool_result_size_bytes")),
                         timestamp=as_str(attrs.get("event.timestamp")),
@@ -310,10 +340,10 @@ def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> T
             elif name == TOOL_DECISION:
                 events.decisions.append(
                     Decision(
-                        tool=str(attrs.get("tool_name") or "?"),
-                        decision=str(attrs.get("decision") or "?"),
-                        source=str(attrs.get("source") or "?"),
-                        tool_source=str(attrs.get("tool_source") or "?"),
+                        tool=name_of(attrs.get("tool_name")),
+                        decision=name_of(attrs.get("decision")),
+                        source=name_of(attrs.get("source")),
+                        tool_source=name_of(attrs.get("tool_source")),
                     )
                 )
             else:
@@ -321,6 +351,7 @@ def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> T
                 usage = events.prompt_usage[str(prompt) if prompt is not None else "?"]
                 usage[0] += sum(as_number(attrs.get(key)) or 0.0 for key in API_TOKEN_KEYS)
                 usage[1] += as_cost(attrs.get("cost_usd")) or 0.0
+    events.unreadable = skipped.lines
     return events
 
 
@@ -580,14 +611,22 @@ def _mcp_note(summary: ToolSummary) -> list[str]:
 
 
 def session_label(session: str | None) -> str:
-    return (session or "?")[:SESSION_PREFIX]
+    return clean_name((session or "?")[:SESSION_PREFIX]) or "?"
 
 
 def when_label(timestamp: str | None) -> str:
     """`2026-10-01T09:06:00.000Z` -> `2026-10-01 09:06`."""
     if not timestamp:
         return "?"
-    return timestamp.replace("T", " ")[:16]
+    return printable_line(timestamp.replace("T", " ")[:16])
+
+
+def instant_key(value: str | None) -> tuple[float, str]:
+    """`agent_usage_report.instant_key` (a timestamp ordered by instant, not by text). Imported when called:
+    that module imports this one."""
+    from agent_usage_report import instant_key as key
+
+    return key(value)
 
 
 def _sessions_table(summary: ToolSummary, limit: int) -> list[str]:
@@ -595,14 +634,15 @@ def _sessions_table(summary: ToolSummary, limit: int) -> list[str]:
     for call in summary.calls:
         per_session[call.session or "?"].append(call)
     last_seen = {
-        session: max((call.timestamp or "" for call in calls), default="") for session, calls in per_session.items()
+        session: max((call.timestamp or "" for call in calls), key=instant_key, default="")
+        for session, calls in per_session.items()
     }
     lines = [
         "Tool calls per session (most recent first)",
         f"{'session':<8} {'last_event':<16} {'calls':>7} {'fail':>5}  top tools",
         "-" * 80,
     ]
-    for session in sorted(per_session, key=lambda s: last_seen[s], reverse=True)[:limit]:
+    for session in sorted(per_session, key=lambda s: instant_key(last_seen[s]), reverse=True)[:limit]:
         calls = per_session[session]
         mix = Counter(call.tool for call in calls)
         top = ", ".join(
@@ -642,14 +682,14 @@ def transcript_dirs(project_dir: Path | None) -> list[Path]:
     The one place to narrow if per-project isolation needs it."""
     if project_dir is None:
         return []
-    return [project_dir, *sorted(project_dir.parent.glob(f"{project_dir.name}--claude-worktrees-*"))]
+    return [project_dir, *worktree_siblings(project_dir)]
 
 
 def one_line(text: str, width: int) -> str:
     """Whitespace collapsed to single spaces, cut to `width` characters with a
     trailing ellipsis when longer."""
-    flat = " ".join("".join(c for c in text if c.isspace() or c.isprintable()).split())  # no escape reaches a terminal
-    return flat if len(flat) <= width else flat[: width - 1] + "…"
+    flat = clean_line(text)  # the rule of a name: no escape reaches a terminal, no hidden run passes
+    return flat if len(flat) <= width else clean_line(flat[: width - 1]) + "…"
 
 
 def summarize_input(tool_input: Mapping[str, object]) -> str:
@@ -661,18 +701,18 @@ def summarize_input(tool_input: Mapping[str, object]) -> str:
 
 
 def join_transcripts(
-    calls: list[ToolCall], dirs: list[Path]
+    calls: list[ToolCall], dirs: list[Path], skipped: Skipped | None = None
 ) -> dict[str, tuple[ti.ToolUseEvent | None, ti.ToolResultEvent | None]]:
     """tool_use_id -> (transcript tool_use, transcript tool_result) for `calls`,
-    parsing only transcripts of sessions that appear in `calls`."""
+    parsing only transcripts of sessions that appear in `calls`; their unreadable lines are counted in `skipped`."""
     wanted = {call.tool_use_id for call in calls if call.tool_use_id}
     sessions = {call.session for call in calls if call.session}
     found: dict[str, list[Any]] = {}
     for directory in dirs:
-        for context in ti.discover_transcripts(directory):
+        for context in ti.discover_transcripts(directory, skipped=skipped):
             if context.session_id not in sessions:
                 continue
-            for event in ti.iter_events(context):
+            for event in ti.iter_events(context, skipped):
                 if isinstance(event, (ti.ToolUseEvent, ti.ToolResultEvent)) and event.tool_use_id in wanted:
                     slot = found.setdefault(event.tool_use_id, [None, None])
                     slot[0 if isinstance(event, ti.ToolUseEvent) else 1] = event
@@ -688,7 +728,8 @@ def _failure_lines(
         return [prefix + "(no transcript match)"]
     lines = []
     if use is not None:
-        name = f"{use.tool_name}: " if use.tool_name != call.tool else ""
+        shown = name_of(use.tool_name)
+        name = f"{shown}: " if shown != call.tool else ""
         lines.append(prefix + name + summarize_input(use.tool_input))
     else:
         lines.append(prefix + "(tool input not in transcript)")
@@ -697,20 +738,30 @@ def _failure_lines(
     return lines
 
 
-def format_failures(events: ToolEvents, project_dir: Path | None, limit: int | None = None) -> str:
+def format_failures(
+    events: ToolEvents, project_dir: Path | None, limit: int | None = None, skipped: Skipped | None = None
+) -> str:
     """Failed calls grouped by (tool, error_type), most frequent group first,
-    each with its `limit` most recent failures joined to the transcripts."""
+    each with its `limit` most recent failures joined to the transcripts; the unreadable lines of the
+    transcripts read are counted in `skipped` for the caller's footer."""
     groups: dict[tuple[str, str], list[ToolCall]] = defaultdict(list)
     for call in events.calls:
         if not call.success:
             groups[(call.tool, call.error_type or "?")].append(call)
     if not groups:
+        if skipped is not None:  # nothing is read, but a link left out is still said
+            for directory in transcript_dirs(project_dir):
+                ti.discover_transcripts(directory, skipped=skipped)
         return "No failed claude_code.tool_result events found."
 
     limit = limit or DEFAULT_FAILURE_LIMIT
     ordered = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))
-    shown = {key: sorted(calls, key=lambda call: call.timestamp or "", reverse=True)[:limit] for key, calls in ordered}
-    joined = join_transcripts([call for calls in shown.values() for call in calls], transcript_dirs(project_dir))
+    shown = {
+        key: sorted(calls, key=lambda call: instant_key(call.timestamp), reverse=True)[:limit] for key, calls in ordered
+    }
+    joined = join_transcripts(
+        [call for calls in shown.values() for call in calls], transcript_dirs(project_dir), skipped
+    )
 
     lines = [
         "Recent tool failures (input and error text from this project's transcripts, truncated)",

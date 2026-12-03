@@ -107,7 +107,7 @@ export const REPORT_VIEWS: readonly string[] = [
 const PLUGIN_FILE_MAX = 128
 const PLUGIN_FILE_CHARS = /^[A-Za-z0-9._/-]+$/
 // Runner options whose next word is their value, not the view.
-const VALUE_OPTIONS: readonly string[] = ['--limit', '--capture']
+const VALUE_OPTIONS: readonly string[] = ['--limit', '--since', '--until', '--capture']
 
 // The plugin root as the engine reports it, or null when matching on it would be unsafe: an empty
 // root would make `/skills/` and `/scripts/` match anywhere, and a backslash means another form.
@@ -133,17 +133,36 @@ function pluginFileName(path: unknown, root: string | undefined): string | null 
 const RUNNER_BEFORE = /^[\s"';&|(]$/
 const RUNNER_AFTER = /^[\s"';&|)]$/
 
-// A Bash command that runs <root>/scripts/reflect_report.py: the allowed view it names, else null.
-// The first word after the runner, up to ; & | or a newline, that is not an option or the value of
-// --limit or --capture; recorded only when it is one of REPORT_VIEWS. Nothing else of the command.
-function reportViewName(command: unknown, root: string | undefined): string | null {
+// The most characters read after one runner while looking for its view (PATH_MAX): without it a command of
+// runners joined with no blank (`"R""R""R"...`) rescans the rest of the command for each one, quadratic.
+// A longer run is not a path, so a --capture value that long no longer records its view.
+const RUNNER_CHARS_MAX = 4096
+
+// The next word of a command, sticky: blanks other than a line end, then a run with no space and no ; & |,
+// read up to one character past the cap so that the cap check above can tell a long run from one at the cap.
+const WORD = new RegExp(`[^\\S\\n\\r]*([^\\s;&|]{1,${RUNNER_CHARS_MAX + 1}})`, 'y')
+
+// The most views one Bash call records: a command that chains more is cut here.
+export const REPORT_VIEWS_CAP = 16
+
+// The most words read after one runner while looking for its view. A value option makes the next runner
+// its value, so a command of `RUNNER --capture RUNNER --capture ...` would otherwise be walked to its end
+// once per occurrence: quadratic. A real call has a handful of options.
+const RUNNER_WORDS_MAX = 32
+
+// A Bash command that runs <root>/scripts/reflect_report.py: every allowed view it names, in order, one
+// per whole-word occurrence of the runner. For each occurrence, the first word after it, up to ; & | or a
+// newline, that is not an option or the value of --limit, --since, --until or --capture; recorded only
+// when it is one of REPORT_VIEWS. Nothing else of the command.
+function reportViewNames(command: unknown, root: string | undefined): string[] {
   const base = usableRoot(root)
-  if (base === null || typeof command !== 'string') return null
+  if (base === null || typeof command !== 'string') return []
   const runner = `${base}/scripts/reflect_report.py`
+  const views: string[] = []
   let from = 0
-  for (;;) {
+  while (views.length < REPORT_VIEWS_CAP) {
     const at = command.indexOf(runner, from)
-    if (at < 0) return null
+    if (at < 0) break
     from = at + 1
     const before = at === 0 ? ' ' : command.charAt(at - 1)
     const end = at + runner.length
@@ -151,22 +170,33 @@ function reportViewName(command: unknown, root: string | undefined): string | nu
     // The runner as a whole word: not the tail of a longer path, not the head of a longer name.
     if (!RUNNER_BEFORE.test(before) || !RUNNER_AFTER.test(after)) continue
     const quoted = (before === '"' || before === "'") && after === before
-    const rest = command.slice(quoted ? end + 1 : end)
-    const stop = rest.search(/[;&|\n\r]/)
-    const words = (stop < 0 ? rest : rest.slice(0, stop)).split(/\s+/).filter(w => w !== '')
-    for (let i = 0; i < words.length; i++) {
-      const word = words[i] ?? ''
-      if (VALUE_OPTIONS.includes(word)) i++
-      else if (!word.startsWith('-')) return REPORT_VIEWS.includes(word) ? word : null
+    // Walk the words after the runner one at a time, stopping at ; & | or a line end: a copy of the rest of
+    // the command per occurrence would make a command of many bare runners quadratic.
+    WORD.lastIndex = quoted ? end + 1 : end
+    let value = false
+    let words = 0
+    for (let m = WORD.exec(command); m !== null && words++ < RUNNER_WORDS_MAX; m = WORD.exec(command)) {
+      if (WORD.lastIndex - end > RUNNER_CHARS_MAX) break
+      const word = m[1] ?? ''
+      if (value) value = false
+      else if (VALUE_OPTIONS.includes(word)) value = true
+      else if (!word.startsWith('-')) {
+        if (REPORT_VIEWS.includes(word)) views.push(word)
+        break
+      }
     }
-    return null
   }
+  return views
 }
 
 export function toolRecord(e: Readonly<Record<string, unknown>>, result: ToolResult, ms: number, pluginRoot?: string) {
   const input = Object.fromEntries(
     Object.entries(e).filter(([key]) => !['tool', 'tool_use_id', 'agentId', 'consent'].includes(key)),
   )
+  const reportViews =
+    e.tool === 'Bash' && result.isError !== true && result.deny === undefined
+      ? reportViewNames(e.command, pluginRoot)
+      : []
   return {
     tool: String(e.tool),
     tool_use_id: e.tool_use_id ?? null,
@@ -187,10 +217,9 @@ export function toolRecord(e: Readonly<Record<string, unknown>>, result: ToolRes
       e.tool === 'Read' && result.isError !== true && result.deny === undefined
         ? pluginFileName(e.file_path, pluginRoot)
         : null,
-    report_view:
-      e.tool === 'Bash' && result.isError !== true && result.deny === undefined
-        ? reportViewName(e.command, pluginRoot)
-        : null,
+    // Every view a Bash command asked the runner for (report_view stays the first, null when none).
+    report_views: reportViews,
+    report_view: reportViews[0] ?? null,
   }
 }
 
@@ -371,29 +400,125 @@ function dispatchTicket(description: unknown): number | null {
   return id > 0 ? id : null
 }
 
-// A skill or agent type name as recorded: a string only, with controls (Cc), format
-// characters such as bidi overrides (Cf), line and paragraph separators, private use, lone surrogates and every
-// space but U+0020 removed, capped at MAX_TYPE_CHARS code points (never cut inside a surrogate pair), never
-// empty. Unassigned code points (Cn) stay, so this and `scripts/safe_name.py` cannot disagree across Unicode
-// versions. The same rule runs when a report reads a name, because older captures hold names as written, and
-// both look at the first 4 * MAX_TYPE_CHARS code points only.
+// A skill or agent type name as recorded: a string only, never empty, capped at MAX_TYPE_CHARS code points
+// (never cut inside a surrogate pair). Controls (Cc), format characters such as bidi overrides (Cf), private use
+// and lone surrogates are removed. Every Zs, U+2028, U+2029 and the whitespace
+// controls (tab, newline, CR, VT, FF, U+001C-U+001F, U+0085) become one space, and a run of spaces becomes one. A
+// ZWJ or ZWNJ stays between two ordinary characters; tag characters stay only as one of the three subdivision flags:
+// U+1F3F4, the tags spelling gbeng, gbsct or gbwls, then U+E007F. U+FE0E and U+FE0F stay only as the one character right
+// after an ordinary kept character that is no variation selector (an emoji with VS16); the other selectors of U+FE00-U+FE0F go.
+// Unassigned code points (Cn) stay, so this and `scripts/safe_name.py` cannot disagree across Unicode versions, except the
+// fixed ranges in HIDDEN_RANGES (U+034F, U+115F-U+1160, U+17B4-U+17B5, U+180B-U+180F, U+2065, U+2800, U+3164, U+FFA0, U+FFF0-U+FFF8,
+// U+11D45, U+11D97, U+13441-U+13442, U+16FE4, U+1D159, the 38 Duployan letters U+1BC11-U+1BC7B named in HIDDEN_RANGES, U+E0000, U+E0002-U+E001F, U+E0080-U+E0FFF, each an invisible value; the Mongolian free variation selectors lose their exact glyph shape) and the variation selectors U+E0100-U+E01EF, which go. The same rule runs when a report reads a name, because older
+// captures hold names as written, and both look at the first 4 * MAX_TYPE_CHARS code points only, cut the
+// cleaned name, and clean the cut once more (a cut must not leave a joiner last or a flag without its end tag).
+// The shared case table is plugin/tests/nameCasesTable.ts.
+const KEEP = 0
+const SPACE = 1
+const JOINER = 2
+const TAG = 3
+const DROP = 4
+const VARIATION = 5
+const FLAG = 0x1f3f4
+const TAG_FIRST = 0xe0020
+const TAG_END = 0xe007f
+const VARIATION_FIRST = 0xfe00
+const VARIATION_LAST = 0xfe0f
+
+// Unassigned or default-ignorable code points that never stay (inclusive): a fixed list, not a category test, so the
+// Unicode versions of Node and of Python cannot disagree. Keep it equal to `_HIDDEN_RANGES` in `scripts/safe_name.py`.
+const HIDDEN_RANGES: readonly (readonly [number, number])[] = [
+  [0x034f, 0x034f],
+  [0x115f, 0x1160],
+  [0x17b4, 0x17b5],
+  [0x180b, 0x180f],
+  [0x2065, 0x2065],
+  [0xfff0, 0xfff8],
+  [0xe0000, 0xe0000],
+  [0xe0002, 0xe001f],
+  [0xe0080, 0xe0fff],
+  [0x3164, 0x3164],
+  [0xffa0, 0xffa0],
+  [0x2800, 0x2800],
+  [0x11d45, 0x11d45],
+  [0x11d97, 0x11d97],
+  [0x13441, 0x13442],
+  [0x16fe4, 0x16fe4],
+  [0x1d159, 0x1d159],
+  [0x1bc11, 0x1bc18],
+  [0x1bc1d, 0x1bc26],
+  [0x1bc2b, 0x1bc2f],
+  [0x1bc39, 0x1bc39],
+  [0x1bc42, 0x1bc42],
+  [0x1bc4c, 0x1bc4e],
+  [0x1bc53, 0x1bc53],
+  [0x1bc56, 0x1bc56],
+  [0x1bc58, 0x1bc5a],
+  [0x1bc60, 0x1bc60],
+  [0x1bc67, 0x1bc69],
+  [0x1bc7b, 0x1bc7b],
+]
+
+// The only tag sequences that stay: U+1F3F4, the tags of one of these three subdivision ids (England, Scotland,
+// Wales), and U+E007F. Any other tag run could carry hidden text, so it does not stay.
+const SUBDIVISION_IDS = new Set(['gbeng', 'gbsct', 'gbwls'])
+
+function isSubdivisionTag(char: string | undefined): boolean {
+  const code = char?.codePointAt(0) ?? 0
+  return code >= 0xe0061 && code <= 0xe007a
+}
+
+function nameKind(char: string): number {
+  const code = char.codePointAt(0) ?? 0
+  if (code === 0x20 || /^[\t\n\v\f\r\x1c-\x1f\x85\u2028\u2029]$/.test(char)) return SPACE
+  if (code === 0x200c || code === 0x200d) return JOINER
+  if (code >= TAG_FIRST && code <= TAG_END) return TAG
+  if (code >= VARIATION_FIRST && code <= VARIATION_LAST) return VARIATION
+  if (HIDDEN_RANGES.some(([low, high]) => code >= low && code <= high)) return DROP
+  if (/^\p{Zs}$/u.test(char)) return SPACE
+  if (/^[\ud800-\udfff]$/.test(char)) return DROP // a lone surrogate half
+  return /^[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}]$/u.test(char) ? DROP : KEEP
+}
+
+function cleanOnce(chars: readonly string[]): string[] {
+  const kinds = chars.map(nameKind)
+  const stays = new Array<boolean>(chars.length).fill(false)
+  kinds.forEach((kind, i) => {
+    if (kind === JOINER) {
+      // out of range reads undefined: no neighbour. A variation selector kept just before counts as the character it follows.
+      stays[i] = (kinds[i - 1] === KEEP || (kinds[i - 1] === VARIATION && stays[i - 1] === true)) && kinds[i + 1] === KEEP
+    } else if (kind === VARIATION) {
+      const code = chars[i]?.codePointAt(0)
+      stays[i] = (code === 0xfe0e || code === 0xfe0f) && kinds[i - 1] === KEEP
+    } else if (kind === KEEP && chars[i]?.codePointAt(0) === FLAG) {
+      let end = i + 1
+      while (end < chars.length && isSubdivisionTag(chars[end])) end++
+      const spelled = chars
+        .slice(i + 1, end)
+        .map((c) => String.fromCharCode((c.codePointAt(0) ?? 0) - 0xe0000))
+        .join('')
+      if (SUBDIVISION_IDS.has(spelled) && chars[end]?.codePointAt(0) === TAG_END) {
+        stays.fill(true, i + 1, end + 1)
+      }
+    }
+  })
+  const out: string[] = []
+  chars.forEach((char, i) => {
+    if (kinds[i] === KEEP || stays[i]) out.push(char)
+    else if (kinds[i] === SPACE && out.length > 0 && out[out.length - 1] !== ' ') out.push(' ')
+  })
+  while (out[out.length - 1] === ' ') out.pop()
+  return out
+}
+
 function cleanName(name: unknown): string | null {
   if (typeof name !== 'string') return null
-  let window = ''
-  let seen = 0
+  const window: string[] = []
   for (const char of name) {
-    if (seen++ >= 4 * MAX_TYPE_CHARS) break
-    window += char
+    if (window.length >= 4 * MAX_TYPE_CHARS) break
+    window.push(char)
   }
-  const clean = Array.from(
-    window
-      .replace(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g, '')
-      .replace(/[\p{Cc}\p{Cf}\p{Co}\p{Zl}\p{Zp}]|(?! )\p{Zs}/gu, '')
-      .trim(),
-  )
-    .slice(0, MAX_TYPE_CHARS)
-    .join('')
-    .trim()
+  const clean = cleanOnce(cleanOnce(window).slice(0, MAX_TYPE_CHARS)).join('')
   return clean === '' ? null : clean
 }
 

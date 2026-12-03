@@ -38,17 +38,22 @@ error names that file.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import json
 import os
 import re
+import secrets
 import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any, BinaryIO
 
 import agent_telemetry as at
 import mod_capture_append as mca
+from regular_file import open_regular_fd
 
 LISTED_LINES = 5  # how many unscrubbed line numbers a summary names
 # What a line that cannot be read as a JSON object becomes (see `_cannot_scrub`).
@@ -291,7 +296,7 @@ def _scrub_text(text: str) -> bytes:
                 if not mca.escape_in_text():
                     return clean
         except UnicodeEncodeError:
-            pass
+            pass  # the result does not encode: the line is scrubbed again with escapes below
         _reset_counts(*counts)
     return scrub_line(text).encode("utf-8", "surrogateescape")
 
@@ -367,32 +372,79 @@ def _result(
     )
 
 
-def _swap_in(path: Path, handle: BinaryIO, size: int, output: bytes) -> None:
+_OPEN_FLAGS = getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _make_temp(path: Path, prefix: str, dir_fd: int | None) -> tuple[int, str]:
+    """A new 0600 file next to `path`: (descriptor, name). With `dir_fd` it is created in that directory by name, so a
+    directory renamed away and replaced by a link cannot redirect it; the name is then relative to `dir_fd`."""
+    if dir_fd is None:
+        return tempfile.mkstemp(dir=path.parent, prefix=prefix)
+    while True:
+        name = prefix + secrets.token_hex(4)
+        try:
+            return os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | _OPEN_FLAGS, 0o600, dir_fd=dir_fd), name
+        except FileExistsError:
+            continue  # the random name is taken: draw another
+
+
+def _make_private(fd: int) -> None:
+    """Mode 0600 on an open file, whatever the umask did to it. Where there is no `fchmod` (Windows) modes mean
+    nothing here, so it is left alone."""
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+
+
+def _swap_in(path: Path, handle: BinaryIO, size: int, output: bytes, dir_fd: int | None = None) -> None:
     """Replace `path` by `output` atomically, mode 0600 and times kept; raises `ScrubError` when the file is no
-    longer the one that was read."""
+    longer the one that was read. With `dir_fd` the name is looked up and replaced in that directory only."""
     stat = os.fstat(handle.fileno())
     try:
-        now = path.stat()
+        now = path.stat() if dir_fd is None else os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         now = None
     if now is None or (now.st_dev, now.st_ino) != (stat.st_dev, stat.st_ino) or now.st_size != size:
         raise ScrubError(f"{path} changed during the pass; nothing written")
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".scrub-")
+    fd, tmp_name = _make_temp(path, path.name + ".scrub-", dir_fd)
     try:
         with os.fdopen(fd, "wb") as tmp:
             tmp.write(output)
             tmp.flush()
             os.fsync(tmp.fileno())
-        Path(tmp_name).chmod(0o600)
-        # A rotated file's mtime is its newest record (prune_rotated), so keep it.
-        os.utime(tmp_name, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        os.replace(tmp_name, path)  # noqa: PTH105  (Path.replace binds os.replace early on 3.10; tests patch it)
+            # The file is made 0600 by `_make_temp`, but a strict umask can have cleared owner bits from it.
+            _make_private(tmp.fileno())
+            # A rotated file's mtime is its newest record (prune_rotated), so keep it.
+            os.utime(tmp.fileno(), ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        if dir_fd is None:
+            os.replace(tmp_name, path)  # noqa: PTH105  (Path.replace binds os.replace early on 3.10; tests patch it)
+        else:
+            os.replace(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     finally:
-        Path(tmp_name).unlink(missing_ok=True)
+        if dir_fd is None:
+            Path(tmp_name).unlink(missing_ok=True)
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_name, dir_fd=dir_fd)
+
+
+def _open_append(path: Path, dir_fd: int | None) -> int:
+    """A write-append fd for `path` (by name in `dir_fd` when given), only if it is a regular file: the open is
+    non-blocking, so a FIFO swapped in is refused at once, not waited on."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK
+    fd = os.open(path, flags) if dir_fd is None else os.open(path.name, flags | _OPEN_FLAGS, dir_fd=dir_fd)
+    try:
+        regular = S_ISREG(os.fstat(fd).st_mode)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        raise OSError(errno.EINVAL, "not a regular file")
+    return fd
 
 
 def _append_late(
-    path: Path, late: bytes, already: int, failed_lines: list[int], blanked_lines: list[int]
+    path: Path, late: bytes, already: int, failed_lines: list[int], blanked_lines: list[int], dir_fd: int | None = None
 ) -> tuple[int, int]:
     """Scrub the records a writer appended to the old file during the pass and append them to the new one. Returns
     how many lines were left unscrubbed and how many were blanked; raises `ScrubError` when the append fails."""
@@ -401,17 +453,48 @@ def _append_late(
     tail = b"".join(clean + b"\n" for clean in _scrub_numbered(late_lines, already + 1, failed_lines, blanked_lines))
     unscrubbed, blanked = _unscrubbed - count, _blanked - blanked_at
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND)
+        fd = _open_append(path, dir_fd)
         with os.fdopen(fd, "ab") as out:
             out.write(tail)
     except OSError as error:
-        raise ScrubError(_late_tail_message(path, path.name, tail, len(late_lines), unscrubbed, error)) from error
+        message = _late_tail_message(path, path.name, tail, len(late_lines), unscrubbed, error, dir_fd)
+        raise ScrubError(message) from error
     return unscrubbed, blanked
 
 
-def _scrub_file(shown: Path, dry_run: bool) -> ScrubResult:
-    path = shown.resolve()  # a symlinked capture is rewritten in place at its target, not replaced by a file
-    with path.open("rb") as handle:
+def _open_regular(name: str, dir_fd: int, shown: Path) -> BinaryIO:
+    """Open `name` in the directory for reading, only if it is a regular file: a directory or a FIFO is refused at once
+    (a FIFO would otherwise block the open), and the descriptor is closed on any failure."""
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | _OPEN_FLAGS, dir_fd=dir_fd)
+    try:
+        handle = os.fdopen(fd, "rb") if S_ISREG(os.fstat(fd).st_mode) else None
+    except BaseException:
+        os.close(fd)
+        raise
+    if handle is None:
+        os.close(fd)
+        raise ScrubError(f"{shown} is not a regular file; nothing written")
+    return handle
+
+
+def _open_named(path: Path) -> BinaryIO:
+    """Open the resolved `path` for reading, only if it is a regular file: a FIFO or a device is refused at once
+    (a plain open would wait on it), judged on the opened descriptor so a swap after the listing cannot slip by."""
+    try:
+        fd = open_regular_fd(path)
+    except OSError as error:
+        if error.errno == errno.EINVAL:
+            raise ScrubError(f"{path} is not a regular file; nothing written") from error
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def _scrub_file(shown: Path, dry_run: bool, dir_fd: int | None = None) -> ScrubResult:
+    # A symlinked capture is rewritten in place at its target, not replaced by a file. With `dir_fd` only the name
+    # counts, looked up in that directory and never followed as a link; the path is kept only to say in messages.
+    path = shown.resolve() if dir_fd is None else shown
+    handle = _open_named(path) if dir_fd is None else _open_regular(path.name, dir_fd, path)
+    with handle:
         size = os.fstat(handle.fileno()).st_size
         raw = handle.read(size)
         lines = _split(raw)
@@ -423,7 +506,7 @@ def _scrub_file(shown: Path, dry_run: bool) -> ScrubResult:
         blanked = _blanked - blanked_before
         changed = sum(1 for old, new in zip(lines, scrubbed, strict=False) if old != new)
         if not dry_run:
-            os.fchmod(handle.fileno(), 0o600)
+            _make_private(handle.fileno())
         if dry_run or not changed:
             counts = (len(lines), len(scrubbed), changed)
             return _result(shown, counts, (unscrubbed, blanked), failed_lines, blanked_lines)
@@ -431,24 +514,28 @@ def _scrub_file(shown: Path, dry_run: bool) -> ScrubResult:
         after = _split(output)
         if len(after) != len(lines) or sum(map(_is_record, after)) != sum(map(_is_record, lines)):
             raise ScrubError(f"{path}: the record count would change; nothing written")
-        _swap_in(path, handle, size, output)
+        _swap_in(path, handle, size, output, dir_fd)
         # A writer that had the old file open can still append to it after the size
         # check above; carry those records over to the new file.
         late = handle.read()
     if late:
-        more_unscrubbed, more_blanked = _append_late(path, late, len(lines), failed_lines, blanked_lines)
+        more_unscrubbed, more_blanked = _append_late(path, late, len(lines), failed_lines, blanked_lines, dir_fd)
         unscrubbed += more_unscrubbed
         blanked += more_blanked
     return _result(shown, (len(lines), len(after), changed), (unscrubbed, blanked), failed_lines, blanked_lines)
 
 
-def _late_tail_message(path: Path, name: str, tail: bytes, count: int, unscrubbed: int, error: OSError) -> str:
+def _late_tail_message(
+    path: Path, name: str, tail: bytes, count: int, unscrubbed: int, error: OSError, dir_fd: int | None = None
+) -> str:
     """Save the tail beside the capture and say where; never print its content. Lines of it
     that could not be scrubbed are saved as they were, and only their count is said."""
     head = f"{path} was scrubbed but {count} record(s) written during the pass could not be appended to it ({error})"
     try:
-        fd, saved = tempfile.mkstemp(dir=path.parent, prefix=name + ".scrub-late-")
+        fd, saved = _make_temp(path, name + ".scrub-late-", dir_fd)
+        saved = saved if dir_fd is None else str(path.parent / saved)  # said as a path; made by name in the directory
         with os.fdopen(fd, "wb") as out:
+            _make_private(out.fileno())  # `mkstemp` is 0600 until a strict umask takes bits off; the note says 0600
             out.write(tail)
     except OSError as save_error:
         return f"{head}, and could not be saved elsewhere either ({save_error}); they are lost"
@@ -459,8 +546,12 @@ def _late_tail_message(path: Path, name: str, tail: bytes, count: int, unscrubbe
     return f"{head}; {what}: append them to {path} by hand"
 
 
-def scrub_files(paths: list[Path], dry_run: bool = False) -> list[ScrubResult]:
-    return [_scrub_file(path, dry_run) for path in paths]
+def scrub_files(paths: list[Path], dry_run: bool = False, *, dir_fd: int | None = None) -> list[ScrubResult]:
+    """Scrub each file. With `dir_fd` (a descriptor for the directory holding them) every open, temp file and replace
+    goes through it by file name, so a directory swapped for a link after the caller checked it cannot redirect a
+    write; a file that is itself a link is refused. Only the file name of each path is used then: its parent
+    directory is ignored (the path is kept for messages)."""
+    return [_scrub_file(path, dry_run, dir_fd) for path in paths]
 
 
 def _numbers(lines: tuple[int, ...], total: int) -> str:

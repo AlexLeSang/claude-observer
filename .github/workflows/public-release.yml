@@ -1,0 +1,58 @@
+# Public repository release check: a pushed tag usage-observer--vX.Y.Z is verified, and nothing is created. It is
+# for the public export only (the private repository has no release page). The run fails when the tag is not
+# usage-observer--vX.Y.Z, when plugin.json names another version than the tag, or when CHANGELOG.md has no non-empty
+# section for the version. This workflow is read-only (`contents: read` only): it makes no
+# release, pushes nothing and moves no branch. The only credential is the run's own GITHUB_TOKEN; no other secret,
+# no pull_request_target, no action beyond the pinned checkout.
+#
+# The operator makes the release by hand, after this run is green on the tag (replace X.Y.Z; run in a checkout of
+# the tagged commit so CHANGELOG.md is the tagged one):
+#   awk -v heading="## [X.Y.Z]" 'index($0, heading) == 1 { on = 1; next } on && /^## / { exit } on { print }' \
+#     CHANGELOG.md > /tmp/notes.md
+#   gh release create usage-observer--vX.Y.Z --verify-tag --title "usage-observer X.Y.Z" --notes-file /tmp/notes.md
+# Moving the `stable` branch stays manual too.
+name: public-release
+
+on:
+  push:
+    tags:
+      - "usage-observer--v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.ref_name }}
+      LC_ALL: C
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against plugin.json and check the release notes in CHANGELOG.md
+        run: |
+          # The tag name is data: it is read from the environment and must be exactly usage-observer--vX.Y.Z.
+          if ! [[ "${TAG}" =~ ^usage-observer--v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "FAIL: tag '${TAG}' is not usage-observer--vX.Y.Z"; exit 1
+          fi
+          version="${TAG#usage-observer--v}"
+          manifest="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' plugin/.claude-plugin/plugin.json | head -n 1)"
+          test "${manifest}" = "${version}" || { echo "FAIL: plugin.json is ${manifest}, the tag is ${version}"; exit 1; }
+          # The section runs from the heading `## [X.Y.Z]` to the next `## ` heading (a later version, or `## Earlier versions`).
+          awk -v heading="## [${version}]" '
+            index($0, heading) == 1 { on = 1; next }
+            on && /^## / { exit }
+            on { print }
+          ' CHANGELOG.md > "${RUNNER_TEMP}/notes.md"
+          if ! grep -q '[^[:space:]]' "${RUNNER_TEMP}/notes.md"; then
+            echo "FAIL: CHANGELOG.md has no non-empty section for ${version}"; exit 1
+          fi
+          echo "notes: $(wc -l < "${RUNNER_TEMP}/notes.md") lines"

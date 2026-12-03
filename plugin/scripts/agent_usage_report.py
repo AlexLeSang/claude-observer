@@ -79,7 +79,6 @@ from model_prices import (
     cache_read_equivalent,
     cache_write_equivalent,
     input_weight,
-    model_label,
     prompt_tokens,
     speed_factor,
     unpriced_footer,
@@ -87,6 +86,7 @@ from model_prices import (
     web_search_equivalent,
 )
 from project_groups import slug_of
+from safe_name import model_label, printable_line
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -99,15 +99,31 @@ def default_project_dir(cwd: Path | None = None) -> Path:
 
 
 def parse_timestamp(value: str | None) -> datetime | None:
-    """Parse an ISO-8601 timestamp to aware UTC (naive = local), else None."""
+    """Parse an ISO-8601 timestamp to aware UTC, else None. A value with no zone is UTC, as in every other time
+    reader here: the machine's zone must not move a window."""
     if not value:
         return None
     try:
         # Python 3.10's fromisoformat rejects a trailing Z (3.11 added it); the project supports 3.10.
         text = value[:-1] + "+00:00" if value.endswith("Z") else value
-        return datetime.fromisoformat(text).astimezone(timezone.utc)
+        moment = datetime.fromisoformat(text)
+        return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
     except (AttributeError, TypeError, ValueError, OverflowError):  # OverflowError: year 1 or 9999 shifted out of range
         return None
+
+
+def instant_key(value: str | None) -> tuple[float, str]:
+    """A sort key that orders timestamps by instant, not by text: raw strings with different UTC offsets sort
+    the wrong way round. A value that cannot be read sorts before every readable one (then by its text)."""
+    moment = parse_timestamp(value)
+    return (moment.timestamp() if moment else float("-inf"), value or "")
+
+
+def first_key(value: str | None) -> tuple[float, str]:
+    """`instant_key` for picking the earliest stamp: an unreadable one sorts after every readable one, so it is
+    never chosen as the first while a readable stamp exists (and `instant_key` never picks it as the last)."""
+    moment = parse_timestamp(value)
+    return (moment.timestamp() if moment else float("inf"), value or "")
 
 
 UNATTRIBUTED: Final[str] = "unattributed"
@@ -177,7 +193,8 @@ def count_unpriced(unpriced: dict[str, dict[str, int]], model: str | None, usage
     tokens = _raw_tokens(usage)
     if tokens == 0:
         return  # Claude Code's `<synthetic>` local-error messages carry zero usage: not a request
-    entry = unpriced.setdefault(model or NO_MODEL, {"requests": 0, "tokens": 0})
+    # keyed by the label, so the JSON key is as clean as the text report's and two ids that look alike share a row
+    entry = unpriced.setdefault(model_label(model) if model else NO_MODEL, {"requests": 0, "tokens": 0})
     entry["requests"] += 1
     entry["tokens"] += tokens
 
@@ -227,15 +244,20 @@ def meta_description(context: ti.TranscriptContext) -> str | None:
 def _dispatch_prompt(context: ti.TranscriptContext) -> str | None:
     """The text of a subagent transcript's first user message (a bare
     string, or the `text` blocks of a content list), or `None` for a
-    main-session transcript or when there is no such message. A main
+    main-session transcript or when there is no such message, or when a line
+    before it was dropped (the dropped line may have been the dispatch, and the
+    next user record is a later message). A main
     session's first prompt is the user's own, never a ticket dispatch."""
     if context.kind != "subagent":
         return None
     from agent_ticket_report import real_prompt_text  # noqa: PLC0415 -- cycle, see ticket_of
 
-    for record in ti.read_jsonl(context.transcript_path, context.root):
+    skipped = tr.Skipped()
+    for record in ti.read_jsonl(context.transcript_path, context.root, skipped):
         if record.get("type") != "user":
             continue
+        if skipped.lines:
+            return None
         message = record.get("message")
         return real_prompt_text(message.get("content") if isinstance(message, dict) else None)
     return None
@@ -306,9 +328,13 @@ class UsageReport:
     # Priced messages whose cache writes carried no TTL split: {"requests", "tokens"}
     # of writes priced at the 5-minute rate, so the totals are a lower bound.
     cache_write_unsplit: Mapping[str, int] = dataclasses.field(default_factory=lambda: {"requests": 0, "tokens": 0})
+    # Transcript lines that were not JSON objects and are in no total.
+    unreadable: int = 0
+    # Symlinked transcripts that were left out (a link is never followed).
+    symlinked: int = 0
 
     def as_dict(self) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "by_ticket": dict(self.by_ticket),
             "by_role": dict(self.by_role),
             "by_model": dict(self.by_model),
@@ -317,6 +343,11 @@ class UsageReport:
             "unpriced": {model: dict(counts) for model, counts in self.unpriced.items()},
             "cache_write_unsplit": dict(self.cache_write_unsplit),
         }
+        if self.unreadable:
+            out["unreadable_lines"] = self.unreadable
+        if self.symlinked:
+            out["symlinked_transcripts"] = self.symlinked
+        return out
 
 
 @dataclasses.dataclass(frozen=True)
@@ -338,10 +369,15 @@ def project_transcript_dirs(project_dir: Path) -> list[Path]:
     return tr.transcript_dirs(project_dir)
 
 
-def discover_project_transcripts(project_dir: Path) -> tuple[ti.TranscriptContext, ...]:
-    """Every transcript of the project and of its worktree sibling folders."""
+def discover_project_transcripts(
+    project_dir: Path, skipped: tr.Skipped | None = None
+) -> tuple[ti.TranscriptContext, ...]:
+    """Every transcript of the project and of its worktree sibling folders. A symlinked one is left out and
+    counted in `skipped.links`."""
     return tuple(
-        context for directory in project_transcript_dirs(project_dir) for context in ti.discover_transcripts(directory)
+        context
+        for directory in project_transcript_dirs(project_dir)
+        for context in ti.discover_transcripts(directory, skipped=skipped)
     )
 
 
@@ -350,17 +386,19 @@ def load_transcripts(
     *,
     since: datetime | None = None,
     until: datetime | None = None,
+    skipped: tr.Skipped | None = None,
 ) -> Mapping[TranscriptRef, tuple[ti.AssistantMessageEvent, ...]]:
     """Every transcript under `project_dir` with at least one deduplicated
     assistant message, filtered whole by `--since`/`--until` against its
     first event timestamp, keyed by its attribution. A response repeated in
     several files (same message id and requestId) is kept only in the file
     holding its best copy among the files the window keeps. The one transcript
-    source shared by the usage report and the `--context` profile."""
+    source shared by the usage report and the `--context` profile. A line of a transcript that is not a JSON
+    object is counted in `skipped.lines`, a symlinked transcript in `skipped.links`."""
     candidates: list[tuple[ti.TranscriptContext, tuple[ti.AssistantMessageEvent, ...]]] = []
-    for context in discover_project_transcripts(project_dir):
+    for context in discover_project_transcripts(project_dir, skipped):
         assistant_events = tuple(
-            event for event in ti.iter_events(context) if isinstance(event, ti.AssistantMessageEvent)
+            event for event in ti.iter_events(context, skipped) if isinstance(event, ti.AssistantMessageEvent)
         )
         if not assistant_events:
             continue
@@ -404,7 +442,8 @@ def build_report(
     unpriced: dict[str, dict[str, int]] = {}
     unsplit = {"requests": 0, "tokens": 0}
 
-    for ref, assistant_events in load_transcripts(project_dir, since=since, until=until).items():
+    skipped = tr.Skipped()
+    for ref, assistant_events in load_transcripts(project_dir, since=since, until=until, skipped=skipped).items():
         for event in assistant_events:
             model = event.model or ref.meta_model
             if not is_priced(model):
@@ -428,6 +467,8 @@ def build_report(
         grand_total=grand_total,
         unpriced=unpriced,
         cache_write_unsplit=unsplit,
+        unreadable=skipped.lines,
+        symlinked=skipped.links,
     )
 
 
@@ -480,6 +521,8 @@ class ContextProfile:
     by_ticket: Mapping[str, ContextRollup]
     unpriced: Mapping[str, Mapping[str, int]] = dataclasses.field(default_factory=dict)
     cache_write_unsplit: Mapping[str, int] = dataclasses.field(default_factory=lambda: {"requests": 0, "tokens": 0})
+    unreadable: int = 0  # transcript lines that were not JSON objects and are in no row
+    symlinked: int = 0  # symlinked transcripts left out
 
 
 def _rollup(rows: Sequence[ContextRow]) -> ContextRollup:
@@ -504,6 +547,8 @@ def _rollups_by(rows: Sequence[ContextRow], key: Callable[[ContextRow], str]) ->
 def build_context_profile(
     events_by_transcript: Mapping[TranscriptRef, tuple[ti.AssistantMessageEvent, ...]],
     budget: int,
+    unreadable: int = 0,
+    symlinked: int = 0,
 ) -> ContextProfile:
     """Pure: per-transcript context rows against `budget`. A turn is over
     budget when its context is strictly greater than `budget`."""
@@ -522,7 +567,7 @@ def build_context_profile(
         weights = tuple(eq_weight(event.usage, event.model or ref.meta_model) for event in events)
         rows.append(
             ContextRow(
-                path=ref.path,
+                path=_shown_path(ref.path, ref.root),
                 ticket=ref.ticket,
                 role=ref.role,
                 turns=len(events),
@@ -542,7 +587,19 @@ def build_context_profile(
         by_ticket=_rollups_by(rows, lambda row: row.ticket),
         unpriced=unpriced,
         cache_write_unsplit=unsplit,
+        unreadable=unreadable,
+        symlinked=symlinked,
     )
+
+
+def _format_unreadable(count: int, symlinked: int = 0) -> list[str]:
+    """The footer lines for transcript lines and symlinked transcripts that were left out; none when none were."""
+    from agent_iteration_report import links_note, unreadable_note  # noqa: PLC0415 -- cycle: it imports this module
+
+    return [
+        *([unreadable_note(count, "transcripts")] if count else []),
+        *([links_note(symlinked)] if symlinked else []),
+    ]
 
 
 def _format_grouping(title: str, totals: Mapping[str, float], *, all_unpriced: bool = False) -> list[str]:
@@ -593,6 +650,7 @@ def format_table(report: UsageReport) -> str:
     lines += _format_unpriced(report.unpriced, "every total above")
     lines += _format_unsplit(report.cache_write_unsplit)
     lines += _format_unpriced_warning(report.unpriced)
+    lines += _format_unreadable(report.unreadable, report.symlinked)
     return "\n".join(lines)
 
 
@@ -630,11 +688,17 @@ def format_context_table(profile: ContextProfile) -> str:
     lines += _format_unpriced(profile.unpriced, "eq above")
     lines += _format_unsplit(profile.cache_write_unsplit)
     lines += _format_unpriced_warning(profile.unpriced)
+    lines += _format_unreadable(profile.unreadable, profile.symlinked)
     return "\n".join(lines)
 
 
 def format_context_json(profile: ContextProfile) -> str:
-    return json.dumps(dataclasses.asdict(profile), indent=2, sort_keys=True)
+    data = dataclasses.asdict(profile)
+    if data.pop("unreadable"):
+        data["unreadable_lines"] = profile.unreadable
+    if data.pop("symlinked"):
+        data["symlinked_transcripts"] = profile.symlinked
+    return json.dumps(data, indent=2, sort_keys=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -688,12 +752,51 @@ def parse_cli_timestamp(raw: str | None) -> tuple[datetime | None, bool]:
     return parsed, parsed is None
 
 
+_WORKTREE_MARK: Final = "--claude-worktrees-"
+
+
+def _shown_path(path: str, root: Path | None = None) -> str:
+    """A transcript's name for printing: its path relative to the transcript folder it was found in (`root`),
+    never the folder's own name, which holds the username slug. A worktree sibling folder is named by its suffix
+    after `--claude-worktrees-`, which keeps its length (cleaned of unprintable characters only), so
+    `<project folder>--claude-worktrees-<suffix>/<rest>` still resolves. The file name (a session or agent id)
+    and, for a subagent transcript, its session folder are cleaned and cut to the name cap. A transcript outside
+    `root`, or with no `root`, is named by its file alone."""
+    full = Path(path)
+    suffix = ""
+    parts = [full.name]
+    if root is not None:
+        try:
+            parts = list(full.relative_to(root).parts)
+            suffix = root.name.partition(_WORKTREE_MARK)[2]
+        except ValueError:
+            pass  # the file is not under the root: keep the bare file name and no suffix
+    chosen = {len(parts) - 1}  # the file name: a session or agent id
+    if len(parts) >= 3 and parts[-2] == "subagents":
+        chosen.add(len(parts) - 3)  # the session folder of a subagent transcript
+    shown = [model_label(p) if i in chosen else printable_line(p) for i, p in enumerate(parts)]
+    return "/".join(([printable_line(suffix)] if suffix else []) + shown)
+
+
 def display_path(path: Path) -> str:
     """The path with the home directory shown as `~`, so output pasted elsewhere carries no home path."""
     try:
         return "~/" + path.relative_to(Path.home()).as_posix()
     except ValueError:
         return str(path)
+
+
+def _no_transcripts(project_dir: Path, links: int, *, as_json: bool) -> int:
+    """No folder or no transcripts at all: say so, a zero table would read as real zero usage. A project of
+    symlinked transcripts only is not an empty one: the count of links left out follows."""
+    message = f"no transcripts found at {display_path(project_dir)}"
+    if links:
+        message += "\n" + _format_unreadable(0, links)[0]
+    if as_json:
+        print(message, file=sys.stderr)
+        return 1
+    print(message)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -718,20 +821,18 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    if not discover_project_transcripts(args.project_dir):
-        # No folder or no transcripts at all: a zero table would read as real zero usage.
-        message = f"no transcripts found at {display_path(args.project_dir)}"
-        if args.json:
-            print(message, file=sys.stderr)
-            return 1
-        print(message)
-        return 0
+    found = tr.Skipped()
+    if not discover_project_transcripts(args.project_dir, found):
+        return _no_transcripts(args.project_dir, found.links, as_json=args.json)
 
     tr.reset_rejected()
     if args.context:
+        skipped = tr.Skipped()
         profile = build_context_profile(
-            load_transcripts(args.project_dir, since=since, until=until),
+            load_transcripts(args.project_dir, since=since, until=until, skipped=skipped),
             args.budget,
+            unreadable=skipped.lines,
+            symlinked=skipped.links,
         )
         print(format_context_json(profile) if args.json else format_context_table(profile))
     else:

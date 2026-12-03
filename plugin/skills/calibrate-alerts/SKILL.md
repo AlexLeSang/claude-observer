@@ -24,6 +24,7 @@ Run from the project directory, with the absolute plugin path, unquoted:
 Lines are `key: value`. Quote the numbers as printed.
 
 - `past subagents: N from S sessions, D1 to D2`: what the figures rest on. `left out: ... last 10 minutes` counts runs that may still be going.
+- `skipped: N unreadable lines` and `dropped: N records of subagents past the limit of L (left out)`: what the script could not use (a torn or corrupt line, an oversized history). They appear only when non-zero, with `--count-only` too. Quote them as printed, and say the figures leave those out.
 - `size pNN` and `active pNN`: the spread of past subagents. `size cutoff pNN: C: flags F (X per week)` is how many past runs would have been flagged by a size limit of C tokens; `active over H h: flags F (...)` is the same for a time limit.
 - `in force:` is what the alerts use today.
 - `recommend:` is the pair that would have flagged at most about 1% of past subagents. Lead with it.
@@ -46,4 +47,4 @@ Lines are `key: value`. Quote the numbers as printed.
 
 - Use only this project's data and cite the `source:` line for the numbers.
 - A flag count is how many past subagents a limit would have flagged, not a prediction.
-- Never advise switching models or effort.
+- Do not recommend a model or effort change: these views show what a setting spends, never whether its answers were better.

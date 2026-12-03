@@ -43,7 +43,8 @@ Claude Code itself emits, mirrored.
   - the Markdown task files of a `kanban` board folder (`tasks/*.md`) for the `tickets` view (the ticket status line), only when the project has
     that board;
   - `~/.claude/plugins/installed_plugins.json`, `~/.claude/settings.json` and the project's
-    `.claude/settings.json` and `.claude/settings.local.json` for the `plugins` view.
+    `.claude/settings.json` and `.claude/settings.local.json` for the `plugins` view; the project's two files are read only when you own them, no one else can write them (`chmod g-w` a
+    `umask 002` file) and they are under 1 MiB.
 - **Names it does record:** the plugin's own skill file names it read and the report view name it
   ran; the ticket number when a subagent description starts with `kanban #<number>`.
 
@@ -61,7 +62,7 @@ only released versions). To follow releases only, or to pin one, add a ref after
 
 ```bash
 claude plugin marketplace add alexlesang/claude-observer#stable
-claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.7.0
+claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.8.0
 ```
 
 Update with `claude plugin update usage-observer@usage-observer`, then `/reload-plugins`.
@@ -124,7 +125,9 @@ and `$.ui.log`, and keeps tallies in `$.store` keyed by session and agent id. It
   subagents each dispatched; `friction` lists failing hook runs and recurring tool error signatures (tool name and
   error kind, never error text, and it reads transcripts to name the plugin behind a failed hook); `sessions` adds
   decision hints and a cache-miss block (counts, tokens and dollars; subagent requests matched by token counts to a
-  native step are labelled a lower bound). The same views are flags of `scripts/agent_telemetry.py report`.
+  native step are labelled a lower bound). `sessions`, `subagents`, `models`, `tickets`, `prompts` and `digest` also take
+  `--since T` and `--until T` (an ISO-8601 date or time, both ends inclusive, a date alone is 00:00 UTC); the other views
+  refuse them. The same views are flags of `scripts/agent_telemetry.py report`.
   Quota pace is `scripts/quota_report.py --pace`: used % against elapsed %, and for the five-hour window one linear
   line labelled arithmetic, not a prediction, with its backtest beside it (37 windows, no method beat assuming no
   growth, this pace overshot). (`personas` is the old name of `subagents` and still runs.) The first
@@ -138,7 +141,8 @@ and `$.ui.log`, and keeps tallies in `$.store` keyed by session and agent id. It
   for a model with no price). It turns urgent (`URGENT 0:55 left`) 1 minute before a 5-minute cache expires and 10
   minutes before a 1-hour cache expires, each cache on its own lifetime, and reads `EXPIRED` with the price after. The
   lifetime is read again after every step; an unknown one counts as 5 minutes (`5m?`), and while a cache is on 5
-  minutes and you are at or past a plan limit the line says so. The line is fixed words, `main`/`sub<N>` labels and numbers, cut to about 120 characters, and
+  minutes and you are at or past a plan limit the line says so, next to the cache it comes from (main's right after main, a
+  subagent's in brackets after that subagent, or after `+N more` when it is folded there). The line is fixed words, `main`/`sub<N>` labels and numbers, cut to about 120 characters, and
   it only observes. Seen on Claude Code 2.1.322 with `fullscreenLayout` on, only: the harness adds a warning glyph and the plugin's name in
   front of it, and both rows are hidden in the detailed transcript view and under a dialog. That the option applies to a running session without a reload, and that the row then clears, is designed but
   UNVERIFIED on a live session.
@@ -171,7 +175,7 @@ and `$.ui.log`, and keeps tallies in `$.store` keyed by session and agent id. It
   | --- | --- |
   | `process.run` | No capture (no appender, no interpreter probe): one toast, `capture is off`, which names the policy as a cause. Records stay buffered. |
   | `session.id`, `session.root` | No capture: one toast naming the setup (`session.id, session.root or process.run`). |
-  | `clock.every` | One toast; the 5 second flush is gone, records are written only at session end (a killed session loses them all). The engine does not report this refusal to the plugin, so the toast comes about 11 seconds in, when no tick has run. |
+  | `clock.every` | One toast; the 5 second flush is gone, records are written only at session end (a killed session loses them all). The engine does not report this refusal to the plugin, so the toast comes 11 seconds after the timer is set, when no tick has run. The timer is set once the start-up calls have answered (the capture path, the install note, the alert calibration), so that is a little over 11 seconds after the session starts. A session that ends sooner still gets the toast at that time, if the process is still running. |
   | `settings.read` | One toast; every other record is written, `plugin_set` is not. |
   | `session.version`, `session.model` | One toast; `session_start` is not written, the rest is. |
   | `store.get`, `store.set` | One toast; capture goes on. A reload may record a session twice, and the health note is not kept. |
@@ -182,6 +186,7 @@ and `$.ui.log`, and keeps tallies in `$.store` keyed by session and agent id. It
   | `ui.toast` | The toasts above cannot show; capture goes on. The host drops a refused toast itself and logs it. |
 
   A toast names the call, and the first cost met, once per process (a reload starts afresh). It never repeats the policy's own text.
+- **Agent type:** an agent id that `$.agent.list` has not named yet (a workflow agent, a compaction or memory fork, or an agent listed a moment after its first event) is not asked again for 60 seconds, so its records carry no agent type (`null`) for up to 60 seconds, even if the agent is listed sooner.
 - Records are buffered in memory (newest 2,000 kept) and flushed every 5 seconds and at session end.
   A session killed between flushes loses the unflushed tail.
 

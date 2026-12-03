@@ -15,8 +15,9 @@ import type { Feed } from './feed'
 import { CacheTracker, MAIN_KEY, REPAINT_SECONDS, agentKey, type StepUsage } from './cache'
 import { DEFAULT_BUDGET, needsClock, renderLine } from './cacheLine'
 import { alertLabel } from './alertEvents'
-import { processTail, readLifetime, subagentTranscript, type TailRead } from './lifetime'
+import { processTail, readLifetime, subagentTranscript, type Lifetime, type TailRead } from './lifetime'
 import { SubLabels } from './subLabels'
+import { SpendTracker, parseStatus } from './spendAlert'
 
 export const SWITCH_KEY = 'usage-observer.cacheLine'
 
@@ -40,7 +41,21 @@ type CacheCtx = {
   // handle that never ticks, and the next repaint then sets it again.
   timerSetAt: number
   lastTickAt: number | undefined
+  // Per loop, the transcript reads in flight and the one step queued behind them (see `readLimitedPerLoop`).
+  reads: Map<string, ReadSlot>
+  // The spend-budget alert: the window's running sum, where the script is run from, and which start-up call is current.
+  spend: SpendTracker
+  spendSource: SpendSource | undefined
+  spendGen: number
+  // Whether the start-up call was made for this load (the switch turning on asks only when it was not).
+  isSpendAsked: boolean
 }
+
+// What the start-up call of `spend_budget.py status` needs: the plugin's root, the capture and its directory.
+export type SpendSource = { python: readonly string[] | undefined; root: string; capture: string; dir: string }
+export const SPEND_TIMEOUT_MS = 5000
+
+type ReadSlot = { running: number; queued: { run: () => void; skip: () => void } | undefined }
 
 // Session starts that begin a new conversation; `compact` keeps the session going.
 const NEW_SESSION = new Set(['startup', 'resume', 'clear', 'fork'])
@@ -63,7 +78,24 @@ function makeCacheCtx(
     timer: undefined,
     timerSetAt: 0,
     lastTickAt: undefined,
+    reads: new Map(),
+    spend: new SpendTracker(),
+    spendSource: undefined,
+    spendGen: 0,
+    isSpendAsked: false,
   }
+}
+
+// The read slots of the old session or of the line while it was on are not carried over: a step of the next one must not
+// wait behind reads whose results the tracker has dropped (a held read lasts up to 21 s). A step queued behind them
+// answers 'unknown' at once; the reads running keep their own slot, which no later step shares.
+function dropReads(ctx: CacheCtx) {
+  for (const slot of ctx.reads.values()) {
+    const waiting = slot.queued
+    slot.queued = undefined
+    waiting?.skip()
+  }
+  ctx.reads = new Map()
 }
 
 function stopTimer(ctx: CacheCtx) {
@@ -103,7 +135,8 @@ async function paint($: Engine, ctx: CacheCtx) {
   let isClockNeeded = false
   try {
     const views = ctx.tracker.view(nowSeconds)
-    $.ui.status(renderLine(views, { budget: ctx.budget }))
+    ctx.spend.advance(nowSeconds)
+    $.ui.status(renderLine(views, { budget: ctx.budget, budgetSegment: ctx.spend.segment() }))
     isClockNeeded = needsClock(views)
   } catch {
     // Observation only: the last text stays.
@@ -167,8 +200,10 @@ export async function cacheSessionStart($: Engine, e: SessionStartInput) {
     if (typeof e.source === 'string' && NEW_SESSION.has(e.source)) {
       stopTimer(ctx)
       ctx.tracker.reset()
+      dropReads(ctx)
       ctx.ownLabels = new SubLabels()
       ctx.mainPath = undefined
+      ctx.spend.newSession()
       rememberPath(ctx, e)
       // The fields exist on a resume or fork only.
       if (e.source === 'resume' || e.source === 'fork') ctx.tracker.seedResume(e)
@@ -233,6 +268,42 @@ async function isNotFile($: Engine, path: string | undefined): Promise<boolean> 
   }
 }
 
+// At most `READS_PER_LOOP` transcript reads run at once per loop, and one step waits behind them: a step that arrives
+// with the reads full queues, and a newer step arriving meanwhile replaces it (the replaced one answers 'unknown' at
+// once; the tracker has already dropped its read for the newer step, so nothing is lost). A burst of steps holds at
+// most three reads per loop, not one per step. Two run at once so a newer step still reads while an older read is held
+// (a hung one lasts up to 21 s). The tracker records every step's begin and end before this runs.
+const READS_PER_LOOP = 2
+
+async function readLimitedPerLoop(ctx: CacheCtx, key: string, read: () => Promise<Lifetime>): Promise<Lifetime> {
+  let slot = ctx.reads.get(key)
+  if (slot === undefined) {
+    slot = { running: 0, queued: undefined }
+    ctx.reads.set(key, slot)
+  }
+  const mine = slot
+  if (mine.running >= READS_PER_LOOP) {
+    const isTurn = await new Promise<boolean>(resolve => {
+      mine.queued?.skip()
+      mine.queued = { run: () => resolve(true), skip: () => resolve(false) }
+    })
+    if (!isTurn) return 'unknown'
+  } else {
+    mine.running++
+  }
+  try {
+    return await read()
+  } finally {
+    const next = mine.queued
+    mine.queued = undefined
+    // A waiting step takes this read's place; with none waiting and none running the slot is gone.
+    if (next !== undefined) next.run()
+    // Only the slot the map still holds is removed: a read that outlived a reset or a switch-off must not delete the
+    // slot a newer step of the loop has put there.
+    else if (--mine.running === 0 && ctx.reads.get(key) === mine) ctx.reads.delete(key)
+  }
+}
+
 // A step ended at `endedAtMs` (the caller's clock when the response arrived, before its other work).
 export async function cacheStepEnd($: Engine, e: { agentId?: string }, usage: StepUsage | null, endedAtMs: number) {
   const ctx = active
@@ -248,8 +319,8 @@ export async function cacheStepEnd($: Engine, e: { agentId?: string }, usage: St
     }
     const path = id === undefined ? ctx.mainPath : subagentTranscript(ctx.mainPath, id)
     const tail = tailOf(ctx, $)
-    await ctx.tracker.stepEnd(key, endedAtMs / 1000, usage, async () =>
-      (await isNotFile($, path)) ? 'unknown' : readLifetime(path, tail),
+    await ctx.tracker.stepEnd(key, endedAtMs / 1000, usage, () =>
+      readLimitedPerLoop(ctx, key, async () => ((await isNotFile($, path)) ? 'unknown' : readLifetime(path, tail))),
     )
     if (id !== undefined) ctx.tracker.setLabel(key, await labelFor($, ctx, id))
   } catch {
@@ -297,11 +368,18 @@ export async function cacheSubagentStop($: Engine, e: { agent_id?: unknown }) {
   await paint($, ctx)
 }
 
-export async function cacheMeasure($: Engine, e: { rateLimits: readonly { percentUsed?: unknown }[] }) {
+export async function cacheMeasure($: Engine, e: { rateLimits: readonly { percentUsed?: unknown }[]; cost?: { usd?: unknown } }) {
   const ctx = active
   if (ctx === undefined) return
   try {
     ctx.tracker.setMeasure(e.rateLimits.map(r => r.percentUsed))
+  } catch {
+    // Observation only.
+  }
+  try {
+    // The rollover first, so a step after the window's end is the new window's own. Kept while the line is off.
+    ctx.spend.advance(await secondsNow($, ctx))
+    ctx.spend.measure(e.cost?.usd)
   } catch {
     // Observation only.
   }
@@ -320,6 +398,52 @@ export async function cacheTick($: Engine) {
   await paint($, active)
 }
 
+// Runs `spend_budget.py status` once and starts the window's sum at its answer. Any failure (no Python, a timeout, a
+// non-zero exit, an unreadable answer, no budget) is no segment. Never reads the capture itself. The answer of a call
+// that a newer one overtook is dropped.
+async function loadSpend($: Engine, ctx: CacheCtx) {
+  const source = ctx.spendSource
+  if (source === undefined) return
+  const gen = ++ctx.spendGen
+  ctx.isSpendAsked = true
+  let isChange = false
+  try {
+    let status: ReturnType<typeof parseStatus>
+    if (source.python !== undefined) {
+      const argv = [...source.python, '-B', `${source.root}/scripts/spend_budget.py`, '--capture', source.capture, 'status']
+      const ran = await $.process.run(argv, { cwd: source.dir, timeoutMs: SPEND_TIMEOUT_MS })
+      status = ran.exitCode === 0 && ran.isStdoutTruncated !== true ? parseStatus(ran.stdout) : undefined
+    }
+    if (gen !== ctx.spendGen) return
+    // A repaint only when the answer changes what is shown: no budget and no old segment paints nothing.
+    isChange = status !== undefined || ctx.spend.isActive
+    if (status === undefined) ctx.spend.clear()
+    else ctx.spend.begin(status)
+  } catch {
+    // Observation only: no segment.
+    if (gen === ctx.spendGen) {
+      isChange = ctx.spend.isActive
+      ctx.spend.clear()
+    }
+  }
+  if (isChange) await paint($, ctx)
+}
+
+// The mod's session start: the budget's spend base, asked of the script once per load, in the background so the start
+// is not held by it. Off (`cacheLine`), no process is run; switching the line on runs it then.
+export async function cacheLoadSpend($: Engine, source: SpendSource): Promise<void> {
+  const ctx = active
+  if (ctx === undefined) return
+  ctx.spendSource = source
+  ctx.isSpendAsked = false
+  ctx.spendGen++
+  if (!ctx.isEnabled) return
+  const work: Promise<void> = loadSpend($, ctx)
+    .catch(() => undefined)
+    .finally(() => void pending.delete(work))
+  pending.add(work)
+}
+
 // A `config.set` result for the switch: a denied or non-boolean change leaves it as it was. Off clears the
 // line once and stops the timer; on paints again.
 async function applySwitch($: Engine, ctx: CacheCtx, result: { value?: unknown; deny?: unknown }) {
@@ -327,10 +451,15 @@ async function applySwitch($: Engine, ctx: CacheCtx, result: { value?: unknown; 
     if (result.deny !== undefined || typeof result.value !== 'boolean' || result.value === ctx.isEnabled) return
     ctx.isEnabled = result.value
     if (ctx.isEnabled) {
+      // The line was off at load, so the script was not run: ask it now.
+      if (ctx.spendSource !== undefined && !ctx.isSpendAsked) await loadSpend($, ctx)
       await paint($, ctx)
       return
     }
     stopTimer(ctx)
+    // Not `dropReads`: that answers the queued step 'unknown' for a tracker that still counts its token, and the
+    // answer would replace the real lifetime. The queued step stays on the old slot and runs when an old read ends.
+    ctx.reads = new Map()
     // Whether the engine's screen clears on `undefined` is UNVERIFIED (the operator's probe steps 2-4 were not run).
     $.ui.status(undefined)
   } catch {

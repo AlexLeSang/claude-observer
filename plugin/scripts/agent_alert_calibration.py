@@ -66,6 +66,13 @@ TRACKED_HINT = (
     f"{'alert-calibration.json'} is tracked by git, so the alerts ignore it "
     "(a cloned repository could set your limits): run `git rm --cached` on it, then calibrate again"
 )
+# git refuses a repository another user owns, so it cannot say whether the file is tracked: the mod ignores the file
+# to be safe, and the cure is git's own `safe.directory`, not `git rm --cached`.
+REFUSED_HINT = (
+    f"git refuses this repository as owned by another user, so the alerts ignore {CALIBRATION_FILE} "
+    "(git cannot say whether it is tracked): after checking who owns it, trust the repository with "
+    "`git config --global --add safe.directory <repository path>`"
+)
 MAX_CUTOFF = 1e12
 MAX_HOURS = 1000.0
 MIN_HOURS = 0.1  # floors for the two arguments: below them every subagent would flag, so a tiny value is a typo
@@ -123,7 +130,10 @@ class Calibration:
 
 
 def _number(value: object) -> float:
-    """A JSON number or an ASCII numeric string, else NaN (`float()` alone takes non-ASCII digits and `1_0`)."""
+    """A JSON number or an ASCII numeric string, else NaN (`float()` alone takes non-ASCII digits and `1_0`).
+
+    This is the twin of `ascii_number` in the probe helpers. Change both.
+    """
     if isinstance(value, bool):
         return math.nan
     if isinstance(value, str) and not (value.isascii() and "_" not in value):
@@ -283,8 +293,10 @@ def _ingest(row: dict[str, Any], agent: _Agent, kind: str) -> None:
     turn = row.get("turn")
     turn = turn if isinstance(turn, str) else ""
     if kind == "turn":
-        agent.recorded.add(turn)
-        agent.turn_ms += _bounded(row.get("ms"), MAX_TURN_MS) or 0.0
+        ms = _bounded(row.get("ms"), MAX_TURN_MS)
+        if ms is not None:  # a turn record with no usable ms is no turn record: its steps' span stands in
+            agent.recorded.add(turn)
+            agent.turn_ms += ms
     else:
         if t is None or not isinstance(row.get("usage"), dict):
             return
@@ -383,6 +395,11 @@ def calibration_tracked(capture: Path) -> bool:
     return capture_exclude.is_tracked(capture.parent / CALIBRATION_FILE)
 
 
+def calibration_tracking(capture: Path) -> str:
+    """`capture_exclude.tracked_state` of the calibration file: "no", "tracked", "refused" or "timeout"."""
+    return capture_exclude.tracked_state(capture.parent / CALIBRATION_FILE)
+
+
 def age_days(cal: Calibration, now: float) -> int:
     return max(0, (datetime.fromtimestamp(now, timezone.utc).date() - cal.calibrated).days)
 
@@ -400,6 +417,24 @@ def calibration_hint(agents: int, cal: Calibration | None, now: float) -> str | 
             "ask Claude to calibrate again"
         )
     return None
+
+
+def skipped_lines(history: History) -> list[str]:
+    """The `key: value` lines for what the read left out, counts only (no line content): subagents past MAX_AGENTS,
+    then lines that were not JSON objects. A dropped subagent counts once per record it has (the cap keeps no key of
+    a dropped agent, or it would not bound memory), so the line says records. Empty when nothing was left out. The report, `--count-only` and the
+    doctor all show these. `plural` is imported here, as the doctor imports this module: a fault in the report
+    helpers must not stop the script from starting."""
+    from agent_iteration_report import plural  # noqa: PLC0415  (a late import: see the docstring)
+
+    out = []
+    if history.dropped_agents:
+        out.append(
+            f"dropped: {plural(history.dropped_agents, 'record')} of subagents past the limit of {MAX_AGENTS:,} (left out)"
+        )
+    if history.bad_lines:
+        out.append(f"skipped: {plural(history.bad_lines, 'unreadable line')}")
+    return out
 
 
 def _g(value: float) -> str:
@@ -432,6 +467,7 @@ def report(
     out.append(f"past subagents: {n} from {history.sessions} sessions, {first_day} to {last_day}")
     if history.recent:
         out.append(f"left out: {history.recent} subagents with a record in the last 10 minutes")
+    out.extend(skipped_lines(history))
     if n < MIN_AGENTS:
         out.append(f"not enough history ({n} subagents, {MIN_AGENTS} needed)")
         out.append(f"keep the defaults: {DEFAULT_CUTOFF} tokens and {DEFAULT_HOURS} h")
@@ -568,6 +604,8 @@ def _build_parser() -> _Parser:
 
 def _print_count_only(shown: str, history: History, cal: Calibration | None, tracked: bool, now: float) -> None:
     print(f"source: {shown}\npast subagents: {len(history.agents)}")
+    for line in skipped_lines(history):
+        print(line)
     if tracked:
         print("calibration: ignored (tracked by git)")
         print(f"hint: {TRACKED_HINT}")

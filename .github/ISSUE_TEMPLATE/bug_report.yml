@@ -1,0 +1,75 @@
+name: Bug report
+description: Something the usage-observer plugin recorded, reported or did wrongly
+title: "[bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Run the doctor first and attach only what it produces. Do not paste your capture, a transcript,
+        a prompt or a file path. The capture holds the names and costs of your work.
+
+        Ask Claude to run the `doctor` skill ("run the usage-observer doctor"), or run
+        `python3 -B <plugin root>/scripts/doctor.py` from your project. It prints one line per check and writes a
+        scrubbed, pseudonymized excerpt to a private file. Open that file, read all of it, and paste it below
+        only if you are happy with every line. The scrub is a filter, not a guarantee.
+
+        If the problem is a way for prompt text or an account identity to reach the capture, do not post it here:
+        follow the security policy.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you saw instead.
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      description: The version shown by `claude plugin list`.
+    validations:
+      required: true
+  - type: input
+    id: claude-code-version
+    attributes:
+      label: Claude Code version
+      description: The output of `claude --version`.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and Python version
+      description: For example "Linux, Python 3.12". The plugin needs Python 3.10 or newer.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor-lines
+    attributes:
+      label: Doctor check lines
+      description: The check lines the doctor printed (ok, warn, fail, unknown, info), not the excerpt.
+      render: text
+    validations:
+      required: false
+  - type: textarea
+    id: doctor-excerpt
+    attributes:
+      label: Doctor excerpt (optional)
+      description: The scrubbed excerpt, only after you have read all of it.
+      render: text
+    validations:
+      required: false
+  - type: dropdown
+    id: found-via
+    attributes:
+      label: How did you find this?
+      description: Which route brought you to the plugin. It helps the maintainer see what reaches people; nothing is collected automatically.
+      options:
+        - Searching or browsing GitHub
+        - A link, post or article
+        - A plugin directory or marketplace listing
+        - A colleague or a friend
+        - Claude Code itself suggested it
+        - Other (say so in "What happened")
+    validations:
+      required: false
