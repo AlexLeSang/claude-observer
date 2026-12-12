@@ -61,7 +61,7 @@ from agent_usage_report import parse_timestamp
 from safe_name import clean_name
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Callable, Iterator
     from datetime import datetime
 
     from agent_telemetry import ProjectFilter
@@ -183,13 +183,14 @@ def _in_window(timestamp: str | None, since: datetime | None, until: datetime | 
     return (since is None or stamp >= since) and (until is None or stamp <= until)
 
 
-def _plugin_event_activations(
-    capture: Path, project_filter: ProjectFilter | None, since: datetime | None, until: datetime | None
-) -> dict[str, Counter[str | None]]:
-    """plugin -> session (None: an event with no session id) -> activations, from the `skill_activated`
-    events that carry a `plugin.name`."""
+def _plugin_event_fold(
+    project_filter: ProjectFilter | None, since: datetime | None, until: datetime | None
+) -> tuple[Callable[[dict[str, Any]], None], dict[str, Counter[str | None]]]:
+    """`(take, counts)`: `take(record)` adds one capture record to `counts`, plugin -> session (None: an event with
+    no session id) -> activations, from the `skill_activated` events that carry a `plugin.name`."""
     counts: dict[str, Counter[str | None]] = defaultdict(Counter)
-    for record in tr.capture_records(capture):
+
+    def take(record: dict[str, Any]) -> None:
         for name, attrs in tr.iter_log_events(record.get("payload")):
             plugin = clean_name(attrs.get("plugin.name"))
             if name != skill_report.SKILL_ACTIVATED or plugin is None:
@@ -201,7 +202,8 @@ def _plugin_event_activations(
                 continue
             session = attrs.get("session.id")
             counts[plugin][None if session is None else str(session)] += 1
-    return counts
+
+    return take, counts
 
 
 def _plugin_activations(
@@ -231,11 +233,10 @@ def _plugin_activations(
 
 
 def _measured_listing(
-    capture: Path, project_filter: ProjectFilter | None, since: datetime | None, until: datetime | None
+    loaded: fixed_report.Capture, since: datetime | None, until: datetime | None
 ) -> tuple[int, float]:
     """(sessions, mean tokens per session) of the main loop's `skill_listing` attachments in the window."""
     chars: Counter[str] = Counter()
-    loaded = fixed_report.load_capture(capture, project_filter)
     for session, raw in loaded.sessions.items():
         for attachment in raw.attachments:
             main_listing = attachment.type == "skill_listing" and attachment.agent is None
@@ -283,47 +284,64 @@ def _mcp_servers(
     server's listing and its calls always meet. A definition with no session id cannot be counted as a listed
     session and is left out; a call with none still counts as a call. The project filter's counters are put
     back afterwards, see `_counts_kept`."""
+    take, finish = _mcp_fold(project_filter, since, until)
     with _counts_kept(project_filter):
-        return _read_mcp_records(capture, project_filter, since, until)
+        for record in tr.capture_records(capture):
+            take(record)
+    return finish()
 
 
-def _read_mcp_records(
-    capture: Path, project_filter: ProjectFilter | None, since: datetime | None, until: datetime | None
-) -> tuple[dict[str, _Server], int, int, int]:
+def _file_mcp(server: _Server, kind: str, record: dict[str, Any], session: str | None, seen: set[str]) -> int:
+    """File one definition or call on its server; the number of `chars` values that were refused (0 or 1)."""
+    if kind == "tool":
+        server.calls += 1
+        server.failed += record.get("error") is True or record.get("denied") is True
+        if session is not None:
+            server.called.add(session)
+        return 0
+    if session is None:
+        return 0
+    tool = tr.as_str(record.get("tool")) or "?"
+    chars = 0
+    refused = 0
+    if record.get("deferred") is True:
+        server.deferred.add(tool)
+    elif record.get("chars") is not None:
+        number = tr.as_number(record.get("chars"))
+        refused = number is None
+        chars = int(number or 0)
+    server.chars[session][tool] = chars
+    seen.add(session)
+    return refused
+
+
+def _mcp_fold(
+    project_filter: ProjectFilter | None, since: datetime | None, until: datetime | None
+) -> tuple[Callable[[dict[str, Any]], None], Callable[[], tuple[dict[str, _Server], int, int, int]]]:
+    """`(take, finish)`: `take(record)` files one capture record; `finish()` returns what `_mcp_servers` returns."""
     servers: dict[str, _Server] = defaultdict(_Server)
     seen: set[str] = set()
     undated = 0
     bad_chars = 0
-    for record in tr.capture_records(capture):
+
+    def take(record: dict[str, Any]) -> None:
+        nonlocal undated, bad_chars
         kind = record.get("kind")
         if kind not in ("tool_describe", "tool") or not isinstance(record.get("mcp_server"), str):
-            continue
+            return
         session = tr.as_str(record.get("session"))
         if project_filter is not None and not project_filter.keep({"session.id": record.get("session")}):
-            continue
+            return
         kept = _in_window(tr.as_str(record.get("ts")), since, until)
         if kept is False:
-            continue
+            return
         undated += kept is None
-        server = servers[clean_name(record["mcp_server"]) or "?"]
-        if kind == "tool":
-            server.calls += 1
-            server.failed += record.get("error") is True or record.get("denied") is True
-            if session is not None:
-                server.called.add(session)
-        elif session is not None:
-            tool = tr.as_str(record.get("tool")) or "?"
-            deferred = record.get("deferred") is True
-            chars = 0
-            if deferred:
-                server.deferred.add(tool)
-            elif record.get("chars") is not None:
-                number = tr.as_number(record.get("chars"))
-                bad_chars += number is None
-                chars = int(number or 0)
-            server.chars[session][tool] = chars
-            seen.add(session)
-    return servers, len(seen), undated, bad_chars
+        bad_chars += _file_mcp(servers[clean_name(record["mcp_server"]) or "?"], kind, record, session, seen)
+
+    def finish() -> tuple[dict[str, _Server], int, int, int]:
+        return servers, len(seen), undated, bad_chars
+
+    return take, finish
 
 
 def _mcp_rows(servers: dict[str, _Server]) -> list[Row]:
@@ -353,6 +371,40 @@ def _sort_key(row: Row) -> tuple[bool, float, float, str]:
     return (used, -(row.activations if used else 0), -(row.tokens or 0.0), row.name)
 
 
+def _read_capture(
+    capture: Path, project_filter: ProjectFilter | None, since: datetime | None, until: datetime | None
+) -> tuple[
+    skill_report.SkillEvents,
+    plugin_report.PluginEvents,
+    dict[str, Counter[str | None]],
+    tuple[dict[str, _Server], int, int, int],
+    fixed_report.Capture,
+]:
+    """The five readings of the capture the report joins, from one read of it: each record is parsed once and
+    handed to every reading in turn. The skill reading is the one that counts for the project filter's summary; the
+    others put its counters back after each record, as a pass of their own would have (see `_counts_kept`)."""
+    take_skill, finish_skill = skill_report.event_fold(project_filter)
+    take_plugin, finish_plugin = plugin_report.event_fold(project_filter)
+    take_activation, event_activations = _plugin_event_fold(project_filter, since, until)
+    take_mcp, finish_mcp = _mcp_fold(project_filter, since, until)
+    take_fixed, finish_fixed = fixed_report.capture_fold(project_filter)
+    skipped = tr.Skipped()
+    for record in tr.capture_records(capture, skipped):
+        take_skill(record)
+        with _counts_kept(project_filter):
+            take_plugin(record)
+            take_activation(record)
+            take_mcp(record)
+            take_fixed(record)
+    return (
+        finish_skill(skipped.lines),
+        finish_plugin(skipped.lines),
+        event_activations,
+        finish_mcp(),
+        finish_fixed(skipped.lines),
+    )
+
+
 def build_report(
     capture: Path,
     project_filter: ProjectFilter | None,
@@ -367,10 +419,8 @@ def build_report(
     """Load, join and sort. `claude_dir` and `project_root` are the local places the plugin registry,
     settings and skill files are read from; `transcript_dir` is the project's transcript directory, read only
     to recover a redacted skill name (None reads none, and such an activation stays `custom_skill`)."""
-    events = skill_report.load_events(capture, project_filter)
+    events, plugin_events, event_activations, mcp_result, listing = _read_capture(capture, project_filter, since, until)
     skill_report.recover_names(events, transcript_dir)
-    with _counts_kept(project_filter):  # the skill pass above is the one that counts
-        plugin_events = plugin_report.load_events(capture, project_filter)
     local = plugin_report.load_local(claude_dir, project_root)
 
     loaded: dict[str, set[str]] = defaultdict(set)
@@ -400,8 +450,6 @@ def build_report(
         acts[activation.name] += 1
         if activation.session is not None:
             used_in[activation.name].add(activation.session)
-    with _counts_kept(project_filter):
-        event_activations = _plugin_event_activations(capture, project_filter, since, until)
     plugin_acts, plugin_sessions = _plugin_activations(
         [(a.name, a.session) for a in events.activations if _in_window(a.timestamp, since, until) is not False],
         event_activations,
@@ -421,11 +469,10 @@ def build_report(
                 plugin_cost.get(name),
             )
         )
-    mcp, mcp_sessions, mcp_undated, mcp_bad_chars = _mcp_servers(capture, project_filter, since, until)
+    mcp, mcp_sessions, mcp_undated, mcp_bad_chars = mcp_result
     rows += _mcp_rows(mcp)
     rows.sort(key=_sort_key)
-    with _counts_kept(project_filter):
-        measured_sessions, measured_tokens = _measured_listing(capture, project_filter, since, until)
+    measured_sessions, measured_tokens = _measured_listing(listing, since, until)
     return UnusedReport(
         rows,
         since_raw if since is not None else None,

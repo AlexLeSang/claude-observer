@@ -23,6 +23,7 @@ is owner-only (0600) and is replaced atomically, never written through a symlink
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import stat
@@ -34,6 +35,7 @@ from typing import TYPE_CHECKING
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_session_report as sr
 import agent_tool_report as tr
+import ledger_view as lv
 from agent_iteration_report import as_int, plural, unreadable_note
 
 if TYPE_CHECKING:
@@ -50,6 +52,7 @@ HIGH_CONTEXT_PERCENT = 80.0
 HIGH_SIDE_COST_PERCENT = 25.0
 NAME_LIMIT = 32
 NAMES_SHOWN = 3
+LEGEND_WIDTH = 200  # the legend line is Markdown text, not a table: no narrow width to fit
 _UNSAFE = re.compile(r"[^A-Za-z0-9._\[\]-]")
 _WHEN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}")
 
@@ -103,6 +106,7 @@ def _total(sessions: list[sr.Session]) -> sr.Session:
         total.cache_read += s.cache_read
         total.cache_creation += s.cache_creation
         total.compactions += s.compactions
+        total.unavailable |= s.unavailable  # a figure any ledger row lacks is unknown in the total, never a short sum
         total.models.update(s.models)
         total.efforts.update(s.efforts)
     return total
@@ -132,14 +136,18 @@ def _row(session: sr.Session, whole: sr.Session | None = None) -> list[str]:
     """`whole` is the unclipped session when the window cut part of it off: the row then shows
     its real start, marked clipped, beside the in-window figures."""
     started = _when(session.first) if whole is None else f"{_when(whole.first)} (clipped)"
+
+    def cell(name: str, text: str) -> str:  # a figure the ledger row does not hold is `-`, never 0
+        return sr.NONE if name in session.unavailable else text
+
     return [
         _code(tr.session_label(session.session)),
         started,
-        sr.format_cost(session),
-        as_int(session.tokens),
-        sr.format_percent(session.cache_percent),
-        _names(session.models),
-        _names(session.efforts),
+        cell("cost", sr.format_cost(session)),
+        cell("tokens", as_int(session.tokens)),
+        cell("tokens", sr.format_percent(session.cache_percent)),
+        cell("models", _names(session.models)),
+        cell("efforts", _names(session.efforts)),
     ]
 
 
@@ -150,19 +158,25 @@ def _notes_block(notes: list[str]) -> list[str]:
 
 def _totals_block(total: sr.Session, count: int) -> list[str]:
     """The `## Totals` section of the whole window."""
-    cost, tokens = sr.format_cost(total), as_int(total.tokens)
-    cache = sr.format_percent(total.cache_percent, 1)
-    side_requests = sr.format_percent(total.side_request_share)
-    side_cost = sr.format_percent(total.side_cost_share)
-    requests = f"{total.requests:,} ({total.iterations:,} loop, {total.side_requests:,} side)"
+
+    def cell(name: str, text: str) -> str:
+        return sr.NONE if name in total.unavailable else text
+
+    cost, tokens = cell("cost", sr.format_cost(total)), cell("tokens", as_int(total.tokens))
+    cache = cell("tokens", sr.format_percent(total.cache_percent, 1))
+    side_requests = cell("side", sr.format_percent(total.side_request_share))
+    side_cost = cell("side_cost", sr.format_percent(total.side_cost_share))
+    loop, side = cell("iterations", f"{total.iterations:,}"), cell("side", f"{total.side_requests:,}")
+    requests = f"{total.requests:,} ({loop} loop, {side} side)"
+    models, efforts = cell("models", _names(total.models)), cell("efforts", _names(total.efforts))
     return [
         "## Totals",
         "",
         f"- Sessions: {count:,}; model requests: {requests}",
         f"- Cost: {cost}; tokens: {tokens}; cache read share: {cache}",
         f"- Side requests: {side_requests} of requests, {side_cost} of cost",
-        f"- Models (loop requests): {_names(total.models)}; effort: {_names(total.efforts)}",
-        f"- Compactions: {total.compactions:,}",
+        f"- Models (loop requests): {models}; effort: {efforts}",
+        f"- Compactions: {cell('compact', f'{total.compactions:,}')}",
         "",
     ]
 
@@ -202,6 +216,7 @@ def format_digest(
     undated: int = 0,
     clipped: dict[str, sr.Session] | None = None,
     unreadable: int = 0,
+    ledger: lv.LedgerSessions | None = None,
 ) -> str:
     """`clipped` maps a session id to its whole session when the window cut part of it off.
     Those rows say so and get no flags: context peak and compactions belong to the whole
@@ -209,16 +224,21 @@ def format_digest(
     clipped = clipped or {}
     lines = [f"{DIGEST_HEADING}: {scope}", "", f"Generated {_utc(now)}.", ""]
     notes = []
+    ledger_note = None if ledger is None else lv.status_note(ledger, any_session=bool(sessions))
     if undated:
         notes.append(f"{plural(undated, 'request')} without a usable timestamp could not be placed in the window; kept")
     if unreadable:
         notes.append(unreadable_note(unreadable))
     if not sessions:
         lines += ["No sessions with model requests in this window.", ""]
-        return "\n".join(lines + _notes_block(notes))
+        return "\n".join(lines + _notes_block([*notes, *([ledger_note] if ledger_note else [])]))
 
     total = _total(sessions)
-    lines += _totals_block(total, len(sessions))
+    # One legend bullet closes the totals and names where the sessions come from: the capture (otel, plugin) or the
+    # rollup ledger.
+    counts = sr.source_counts(sessions)
+    legend = lv.sessions_legend(counts, LEGEND_WIDTH)
+    lines += [*_totals_block(total, len(sessions))[:-1], f"- {legend}", ""]
     lines += _sessions_block(sessions, clipped, top)
     lines += _worth_a_look_block(sessions, clipped)
     if clipped:
@@ -228,9 +248,11 @@ def format_digest(
         )
     if total.uncosted:
         notes.append(f"{plural(total.uncosted, 'request')} without cost (left out of cost)")
-    missing = sum(s.peak_context is None for s in sessions)
+    missing = sum(s.peak_context is None for s in sessions if s.source != lv.LEDGER)
     if missing:
         notes.append(f"peak context needs the plugin capture; {plural(missing, 'session')} without it")
+    if ledger_note:
+        notes.append(ledger_note)
     return "\n".join(lines + _notes_block(notes))
 
 
@@ -259,25 +281,39 @@ def build(
     now = now or datetime.now(timezone.utc)
     if days is not None:
         since = since_days(days, now)
-    loaded, undated = sr.filter_window(
-        sr.load_capture(capture, project_filter),
-        None if last_session else since,
-        None if last_session else until,
-    )
-    sessions = sr.build_report(loaded).sessions
+    everything = sr.load_capture(capture, project_filter)
+    low, high = (None, None) if last_session else (since, until)
+    loaded, undated = sr.filter_window(everything, low, high)
+    # The sessions the capture no longer holds come from the rollup ledger (labelled `ledger`); under a project
+    # filter none is added, because this view does not read the ledger under a filter.
+    raw_ids = {r.session for r in [*everything.requests, *everything.steps]}
+    found = lv.ledger_sessions(capture, raw_ids, low, high, project_filtered=project_filter is not None)
+    report = sr.with_ledger(sr.build_report(loaded), found)
+    sessions = report.sessions
     clipped: dict[str, sr.Session] = {}
     if not last_session and (since is not None or until is not None):
-        whole = {s.session: s for s in sr.build_report(sr.load_capture(capture, project_filter)).sessions}
+        whole = {s.session: s for s in sr.build_report(everything).sessions}
         clipped = {
             s.session: whole[s.session]
             for s in sessions
             if s.session in whole and whole[s.session].requests != s.requests
         }
+    ledger = report.ledger
     if last_session:
         sessions = sessions[:1]
+        if ledger is not None:  # the Notes speak of the session shown, not of the ledger sessions the cut dropped
+            shown = {s.session for s in sessions}
+            ledger = dataclasses.replace(ledger, rows=tuple(r for r in ledger.rows if r["session"] in shown))
     scope = scope_label(days, since, until, last_session)
     return format_digest(
-        sessions, scope, now, top, 0 if last_session else undated, clipped, unreadable=loaded.unreadable
+        sessions,
+        scope,
+        now,
+        top,
+        0 if last_session else undated,
+        clipped,
+        unreadable=loaded.unreadable,
+        ledger=ledger,
     )
 
 

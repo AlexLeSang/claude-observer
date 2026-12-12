@@ -60,6 +60,9 @@ first; `--json` prints a document (see agent_unused_report.py).
 `report --sessions` prints one row per session: cost, tokens, cache share, models
 and effort, iterations, side-request share, peak context and compactions (see
 agent_session_report.py).
+`report --value [--change-date D] [--json]` puts failure, repeat, interrupt and permission-mode signals beside each
+session's cost with printed coverage, and with `--change-date` compares the sessions before and after a UTC date
+(friction, not quality; see agent_value_report.py and agent_value_view.py).
 `report --digest` writes a Markdown summary of the last `--days N` days (default 7), a
 `--since`/`--until` window or `--last-session` to `--out` (default: `agent-digest.md` beside the
 capture, owner-only, replaced each run; refuses the capture file or any file that is not a digest) and prints the path
@@ -84,6 +87,7 @@ Usage:
     scripts/agent_telemetry.py report --plugins
     scripts/agent_telemetry.py report --unused [--since T] [--until T] [--json]
     scripts/agent_telemetry.py report --sessions [--since T] [--until T]
+    scripts/agent_telemetry.py report --value [--change-date YYYY-MM-DD] [--json]
     scripts/agent_telemetry.py report --digest
     scripts/agent_telemetry.py report --project <name>   # another project's label
     scripts/agent_telemetry.py report --all-projects     # every project, with a warning
@@ -101,7 +105,7 @@ prints a warning line first.
 PRIVACY: every payload the old receiver took carried `user.email`, `user.id`,
 `organization.id`, account IDs and the repository owner, name and URL; it dropped them (IDENTITY_ATTRIBUTES)
 before writing. The plugin's capture drops the same names. A capture is rotated by size, rotated files are deleted
-after 90 days, and `report` reads the rotated files too. The capture is gitignored and must stay local.
+after 365 days (or past 100 files), and `report` reads the rotated files too. The capture is gitignored and must stay local.
 """
 
 from __future__ import annotations
@@ -146,15 +150,16 @@ DEFAULT_CAPTURE = Path.cwd() / "logs" / "agent-telemetry.jsonl"
 # Retention: the live capture is rotated to <capture>.1 before it would grow past
 # DEFAULT_MAX_BYTES. A rotated file is deleted once its mtime (its newest record)
 # is more than DEFAULT_RETENTION_DAYS old, so at least that much history is kept.
-# Disk use is therefore age-bound, not size-bound: about 90 days of capture plus
-# up to one file of slack. At the shared capture's observed rate (~573 MB in two
-# weeks, identity fields included) that is about 3.7 GB, under 4 GB with slack.
-# DEFAULT_BACKUPS caps the rotated files at about 6 GB (60 x 100 MiB, above the ~37 files 90 days
-# need), so a flood of writes cannot fill the disk before age pruning has anything to drop
-# `--backups 0` removes the cap.
+# Disk use is therefore age-bound first: about 365 days of capture plus up to one
+# file of slack. A plugin capture was measured at about 23 MB a day on average and
+# about 100 MB on a busy day, so a year is about 8 GB.
+# DEFAULT_BACKUPS caps the rotated files at about 10 GiB (100 x 100 MiB), above that year,
+# so a flood of writes cannot fill the disk before age pruning has anything to drop;
+# `--backups 0` removes the cap. The plugin passes both from its options
+# (`retentionDays`, `backups`); the doctor prints which of the two cuts first.
 DEFAULT_MAX_BYTES = 100 * 1024 * 1024
-DEFAULT_RETENTION_DAYS = 90
-DEFAULT_BACKUPS = 60
+DEFAULT_RETENTION_DAYS = 365
+DEFAULT_BACKUPS = 100
 
 # Identity attributes Claude Code puts on every resource, data point and log
 # record: the account, and (OTEL_METRICS_INCLUDE_REPOSITORY) the repository
@@ -453,15 +458,8 @@ def aggregate(
     which is what you would do for a CUMULATIVE sum -- silently under-reports.
     """
     totals: dict[tuple[str, str], dict[str, int]] = defaultdict(lambda: defaultdict(int))
-    for line in iter_capture_lines(capture):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            record = json.loads(line)
-        except (ValueError, RecursionError):  # a bare ValueError: an integer past the digit limit
-            record = None
-        if not isinstance(record, dict):
+    for record in iter_capture_records(capture):
+        if record is None:
             if skipped is not None:
                 skipped.lines += 1
             continue
@@ -539,8 +537,10 @@ def drop_identity(value: Any) -> Any:
     return value
 
 
-# ASCII digits only: `str.isdigit` also accepts "\u00b2", which `int` rejects.
-ASCII_NUMBER = re.compile(r"[0-9]+")
+# ASCII digits only: `str.isdigit` also accepts "\u00b2", which `int` rejects. At most 18 digits: a longer run is
+# no rotation number (the writer counts up from 1), and `int` of a run past the interpreter's digit limit raises.
+MAX_ROTATION_DIGITS = 18
+ASCII_NUMBER = re.compile(rf"[0-9]{{1,{MAX_ROTATION_DIGITS}}}")
 _WARNED: set[str] = set()
 
 
@@ -582,6 +582,22 @@ def rotated_captures(capture: Path) -> list[Path]:
     return [path for _, path in sorted(numbered, reverse=True)]
 
 
+JSON_SPACE = " \t\r\n"  # what `json.loads` skips around a value; `str.strip()` strips more
+
+
+def _raw_lines(capture: Path) -> Iterator[str]:
+    """Every line of the rotated files oldest first, then the live file, with no re-sent-batch rule."""
+    for path in [*rotated_captures(capture), capture]:
+        try:  # one open that checks the type on the descriptor: an is_file() look first leaves a swap window
+            fd = open_regular_fd(path)
+        except OSError as error:
+            if error.errno in (errno.ENOENT, errno.EINVAL, errno.EISDIR, errno.ELOOP, errno.ENOTDIR):
+                continue  # missing, not a regular file (a FIFO, a directory) or a link loop: not history
+            raise
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
+            yield from handle
+
+
 def iter_capture_lines(capture: Path) -> Iterator[str]:
     """Yield every line of a capture: rotated files oldest first, then the live file.
 
@@ -594,18 +610,45 @@ def iter_capture_lines(capture: Path) -> Iterator[str]:
     neither field and pass untouched.
     """
     seen: set[tuple[Any, Any]] = set()
-    for path in [*rotated_captures(capture), capture]:
-        try:  # one open that checks the type on the descriptor: an is_file() look first leaves a swap window
-            fd = open_regular_fd(path)
-        except OSError as error:
-            if error.errno in (errno.ENOENT, errno.EINVAL, errno.EISDIR, errno.ELOOP, errno.ENOTDIR):
-                continue  # missing, not a regular file (a FIFO, a directory) or a link loop: not history
-            raise
-        with os.fdopen(fd, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                if '"seq"' in line and _is_repeat(line, seen):
-                    continue
-                yield line
+    for line in _raw_lines(capture):
+        if '"seq"' in line and _is_repeat(line, seen):
+            continue
+        yield line
+
+
+def iter_capture_entries(capture: Path) -> Iterator[tuple[str, dict[str, Any] | None]]:
+    """Yield `(line, record)` for every non-blank line of a capture: `record` is the line's JSON object, None for a
+    line that is not one (torn, a stray byte, an integer past the digit limit, nesting past the recursion limit, an
+    array or a number).
+
+    The same lines, order and re-sent-batch rule as `iter_capture_lines`, but each line is parsed once: the parse
+    that finds a repeated (run, seq) is the one the caller gets. `record` is the parse of the stripped line, as
+    `agent_tool_report.capture_records` always read it."""
+    seen: set[tuple[Any, Any]] = set()
+    for line in _raw_lines(capture):
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            record = json.loads(text)
+        except (ValueError, RecursionError):  # a bare ValueError: an integer past the digit limit
+            yield line, None
+            continue
+        if not isinstance(record, dict):
+            yield line, None
+            continue
+        # `iter_capture_lines` tests the raw line: it looks only at a line that names "seq" and that `json.loads`
+        # itself reads (it skips only JSON whitespace; `strip` also drops others, which that parse would reject).
+        if '"seq"' in line and text == line.strip(JSON_SPACE) and _seen_before(record, seen):
+            continue
+        yield line, record
+
+
+def iter_capture_records(capture: Path) -> Iterator[dict[str, Any] | None]:
+    """Yield the JSON object of every non-blank line of a capture, None for a line that is not one; see
+    `iter_capture_entries`."""
+    for _, record in iter_capture_entries(capture):
+        yield record
 
 
 def _is_repeat(line: str, seen: set[tuple[Any, Any]]) -> bool:
@@ -614,7 +657,12 @@ def _is_repeat(line: str, seen: set[tuple[Any, Any]]) -> bool:
         record = json.loads(line)
     except (ValueError, RecursionError):
         return False
-    if not isinstance(record, dict) or "run" not in record or "seq" not in record:
+    return isinstance(record, dict) and _seen_before(record, seen)
+
+
+def _seen_before(record: dict[str, Any], seen: set[tuple[Any, Any]]) -> bool:
+    """Whether the record's (run, seq) is in `seen`, adding it when new; a record without both is never a repeat."""
+    if "run" not in record or "seq" not in record:
         return False
     key = (record["run"], record["seq"])
     try:
@@ -899,16 +947,32 @@ def _report_tools(
     if project_filter is not None:
         print(project_filter.summary())
     views = []
+    ledger_notes: list[str] = []
     if args.tools or args.by_session:  # --by-session implies --tools
+        import ledger_view
+
         summary = tool_report.summarize(events)
-        views.append(tool_report.format_tool_report(summary, args.by_session, args.limit))
+        views.append(tool_report.format_tool_report(summary, args.by_session, args.limit, legend=True))
+        # The ledger keeps none of this view's per-tool figures: its sessions are counted and said, never added. The
+        # view has no window; the raw ids are every session the capture holds, so none is counted twice.
+        refused = tool_report.rejected_count()
+        everything = iteration_report.load_capture(capture, project_filter)
+        tool_report.forget_rejected_since(refused)  # a second read of the same capture: its refusals are counted once
+        raw_ids = {r.session for r in [*everything.requests, *everything.steps]}
+        raw_ids |= {c.session for c in [*everything.native_calls, *everything.otel_calls]}
+        raw_ids |= {d.session for d in events.decisions if d.session is not None}
+        found = ledger_view.ledger_sessions(capture, raw_ids, project_filtered=project_filter is not None)
+        ledger_notes = tool_report.ledger_notes(found, bool(summary.tools or summary.decisions))
     if args.failures:
         views.append(
             tool_report.format_failures(
                 events, _transcript_dir(project_filter, project_dir), args.limit, transcript_lines
             )
         )
-    notes = iteration_report.unreadable_notes(events.unreadable, transcript_lines.lines, transcript_lines.links)
+    notes = [
+        *iteration_report.unreadable_notes(events.unreadable, transcript_lines.lines, transcript_lines.links),
+        *ledger_notes,
+    ]
     if notes:
         views.append("\n".join(["Notes", *notes]))
     print("\n\n".join(views))
@@ -923,6 +987,7 @@ def _report_friction(
 ) -> int:
     # Imported here so this file keeps depending on the standard library alone.
     import agent_friction_report as friction_report
+    import agent_iteration_report as iteration_report
 
     if project_filter is not None:  # stdout stays one JSON document: with --json the summary goes to stderr
         print(project_filter.summary(), file=sys.stderr if args.json else sys.stdout)
@@ -930,7 +995,16 @@ def _report_friction(
 
     dirs = tool_report.transcript_dirs(_transcript_dir(project_filter, project_dir))
     limit = args.limit or friction_report.TABLE_LIMIT
-    print(friction_report.render(capture, project_filter, as_json=args.json, transcript_dirs=dirs, limit=limit))
+    # The ledger cannot fill this view (no tool name, no hook executions): its sessions are counted and said, never added.
+    # The view has no window, so every session of the capture is raw.
+    everything = iteration_report.load_capture(capture, project_filter)
+    raw_ids = {r.session for r in [*everything.requests, *everything.steps]}
+    raw_ids |= {c.session for c in [*everything.native_calls, *everything.otel_calls]}
+    print(
+        friction_report.render(
+            capture, project_filter, as_json=args.json, transcript_dirs=dirs, limit=limit, capture_sessions=raw_ids
+        )
+    )
     return 0
 
 
@@ -979,19 +1053,25 @@ def _report_subagents(
     import agent_iteration_report as iteration_report
     import agent_subagent_report as subagent_report
     import agent_usage_report as usage_report
+    import ledger_view
 
     since, _ = usage_report.parse_cli_timestamp(args.since)
     until, _ = usage_report.parse_cli_timestamp(args.until)
-    loaded, undated = iteration_report.filter_window(
-        iteration_report.load_capture(capture, project_filter), since, until
-    )
+    everything = iteration_report.load_capture(capture, project_filter)
+    loaded, undated = iteration_report.filter_window(everything, since, until)
     if project_filter is not None:
         print(project_filter.summary(), file=sys.stderr if args.json else sys.stdout)
     report = iteration_report.build_report(loaded, _transcript_dir(project_filter, project_dir))
+    # The view adds none of its figures from the ledger (no median iterations, tool calls): its sessions are counted, never added.
+    # A session the window cut from the capture is still in the capture, so the raw ids come from `everything`.
+    raw_ids = {r.session for r in [*everything.requests, *everything.steps]}
+    raw_ids |= {c.session for c in [*everything.native_calls, *everything.otel_calls]}
+    found = ledger_view.ledger_sessions(capture, raw_ids, since, until, project_filtered=project_filter is not None)
+    ledger = subagent_report.LedgerContext(found, subagent_report.session_sources(loaded, report.runs))
     if args.json:
-        print(json.dumps(subagent_report.report_json(report, args.limit), indent=2))
+        print(json.dumps(subagent_report.report_json(report, args.limit, ledger), indent=2))
     else:
-        print(subagent_report.format_report(report, args.limit))
+        print(subagent_report.format_report(report, args.limit, ledger))
     _print_undated(undated, sys.stderr if args.json else sys.stdout)
     return 0
 
@@ -1003,14 +1083,24 @@ def _report_reasoning(
     project_dir: Path | None,
 ) -> int:
     # Imported here so this file keeps depending on the standard library alone.
+    import agent_iteration_report as iteration_report
     import agent_reasoning_report as reasoning_report
+    import ledger_view
 
     report = reasoning_report.build_report(
         capture, project_filter, _transcript_dir(project_filter, project_dir), all_projects=project_filter is None
     )
     if project_filter is not None:
         print(project_filter.summary())
-    print(reasoning_report.format_report(report, args.limit))
+    # The ledger keeps no thinking tokens: its sessions are counted, never added. The view has no window. A session
+    # the capture holds (any record) or a transcript holds is not a ledger-only session.
+    everything = iteration_report.load_capture(capture, project_filter)
+    raw_ids = {r.session for r in [*everything.requests, *everything.steps]}
+    raw_ids |= {c.session for c in [*everything.native_calls, *everything.otel_calls]}
+    raw_ids |= report.seen_sessions  # a transcript session whose messages carry no thinking counts is still there
+    raw_ids |= ledger_view.capture_session_ids(capture)  # and a capture session holding only unread event kinds
+    found = ledger_view.ledger_sessions(capture, raw_ids, project_filtered=project_filter is not None)
+    print(reasoning_report.format_report(report, args.limit, found))
     return 0
 
 
@@ -1038,12 +1128,18 @@ def _report_models(
     import agent_model_report as model_report
     import agent_session_report as session_report
     import agent_usage_report as usage_report
+    import ledger_view
 
     since, _ = usage_report.parse_cli_timestamp(args.since)
     until, _ = usage_report.parse_cli_timestamp(args.until)
-    loaded, undated = session_report.filter_window(model_report.load_capture(capture, project_filter), since, until)
+    everything = model_report.load_capture(capture, project_filter)
+    loaded, undated = session_report.filter_window(everything, since, until)
     before, after = session_report.window_lines(args.since, args.until, undated)
-    report = model_report.build_report(loaded)
+    # The ledger cannot fill this view (no output per model and effort, no stop reasons): its sessions are counted
+    # and said, never added.
+    raw_ids = {r.session for r in [*everything.requests, *everything.steps]}
+    found = ledger_view.ledger_sessions(capture, raw_ids, since, until, project_filtered=project_filter is not None)
+    report = model_report.build_report(loaded, found)
     if project_filter is not None:
         print(project_filter.summary())
     print("\n".join([*before, model_report.format_report(report, args.limit), *after]))
@@ -1155,12 +1251,27 @@ def _report_sessions(
     # Imported here so this file keeps depending on the standard library alone.
     import agent_session_report as session_report
     import agent_usage_report as usage_report
+    import ledger_view
 
     since, _ = usage_report.parse_cli_timestamp(args.since)
     until, _ = usage_report.parse_cli_timestamp(args.until)
-    loaded, undated = session_report.filter_window(session_report.load_capture(capture, project_filter), since, until)
+    everything = session_report.load_capture(capture, project_filter)
+    loaded, undated = session_report.filter_window(everything, since, until)
     before, after = session_report.window_lines(args.since, args.until, undated)
-    report = session_report.build_report(loaded)
+    # The sessions the capture no longer holds come from the rollup ledger, labelled `ledger`.
+    raw_ids = {r.session for r in [*everything.requests, *everything.steps]}
+    report = session_report.with_ledger(
+        session_report.build_report(loaded),
+        ledger_view.ledger_sessions(
+            capture,
+            raw_ids,
+            since,
+            until,
+            project_filtered=project_filter is not None,
+            project=None if project_filter is None else project_filter.project,
+            project_sessions=() if project_filter is None else project_filter.sessions,
+        ),
+    )
     if args.json:  # stdout stays one JSON document: the project summary goes to stderr
         if project_filter is not None:
             print(project_filter.summary(), file=sys.stderr)
@@ -1176,6 +1287,36 @@ def _report_sessions(
     if project_filter is not None:
         print(project_filter.summary())
     print("\n".join([*before, session_report.format_report(report, args.limit), *after]))
+    return 0
+
+
+def _report_value(
+    args: argparse.Namespace,
+    capture: Path,
+    project_filter: ProjectFilter | None,
+    project_dir: Path | None,
+) -> int:
+    """The value view over the whole capture (it takes no window) and the project's transcripts."""
+    # Imported here so this file keeps depending on the standard library alone.
+    import agent_session_report as session_report
+    import agent_value_report as value_report
+    import agent_value_view as value_view
+
+    report = value_report.build_value_report(
+        session_report.load_capture(capture, project_filter),
+        value_report.load_iteration_capture(capture, project_filter),
+        value_report.load_signals(capture, project_filter),
+        _transcript_dir(project_filter, project_dir),
+    )
+    split = None
+    if args.change_date is not None:
+        split = value_view.split_sessions(report.sessions, value_view.parse_change_date(args.change_date))
+    if project_filter is not None:  # stdout stays one JSON document: with --json the summary goes to stderr
+        print(project_filter.summary(), file=sys.stderr if args.json else sys.stdout)
+    if args.json:
+        print(json.dumps(value_view.report_json(report, args.limit, split), indent=2))
+    else:
+        print(value_view.format_report(report, args.limit, split))
     return 0
 
 
@@ -1263,20 +1404,26 @@ def _report_tickets(
     import agent_session_report as session_report
     import agent_ticket_report as ticket_report
     import agent_usage_report as usage_report
+    import ledger_view
 
     since, _ = usage_report.parse_cli_timestamp(args.since)
     until, _ = usage_report.parse_cli_timestamp(args.until)
     board = ticket_report.read_board(Path(args.board)) if args.board else None
     if args.board and not (Path(args.board) / "tasks").is_dir():
         print("--board: no tasks directory under the given path, so every status is '?'", file=sys.stderr)
-    loaded, undated = session_report.filter_window(session_report.load_capture(capture, project_filter), since, until)
+    everything = session_report.load_capture(capture, project_filter)
+    loaded, undated = session_report.filter_window(everything, since, until)
     report = ticket_report.build_report(
         loaded, _transcript_dir(project_filter, project_dir), board, budget_seconds=args.scan_seconds
     )
     if project_filter is not None:
         print(project_filter.summary())
     window = ticket_report.window_label(since, until, args.since, args.until)
-    print(ticket_report.format_report(report, args.limit, window, undated))
+    # The ledger holds no ticket, so it cannot fill this view: its sessions are counted and said, never added.
+    raw_ids = {r.session for r in [*everything.requests, *everything.steps]}
+    found = ledger_view.ledger_sessions(capture, raw_ids, since, until, project_filtered=project_filter is not None)
+    ledger = ticket_report.LedgerContext(found, ticket_report.session_sources(loaded))
+    print(ticket_report.format_report(report, args.limit, window, undated, ledger))
     return 0
 
 
@@ -1292,6 +1439,52 @@ def cmd_report(args: argparse.Namespace) -> int:
     if note:
         print(note, file=sys.stderr if args.json else sys.stdout)
     return status
+
+
+VALUE_RIVALS = (
+    "digest",
+    "tickets",
+    "sessions",
+    "prompts",
+    "iterations",
+    "subagents",
+    "reasoning",
+    "context",
+    "models",
+    "fixed_context",
+    "skills",
+    "plugins",
+    "unused",
+    "friction",
+    "tools",
+    "failures",
+    "by_session",
+)
+
+
+def _value_conflict(args: argparse.Namespace) -> str | None:
+    """`--value` prints its own view and overrides nothing: any other view flag is refused, naming both."""
+    if not args.value:
+        return None
+    for name in VALUE_RIVALS:
+        if getattr(args, name):
+            return f"--value and --{name.replace('_', '-')} cannot be combined: each prints its own view; run them one at a time"
+    return None
+
+
+def _change_date_error(args: argparse.Namespace) -> str | None:
+    """Why `--change-date` cannot be used, or None."""
+    if args.change_date is None:
+        return None
+    if not args.value:
+        return "--change-date only applies to --value"
+    import agent_value_view as value_view
+
+    try:
+        value_view.parse_change_date(args.change_date)
+    except ValueError:
+        return f"--change-date is not YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ (UTC): {printable_line(args.change_date)!r}"
+    return None
 
 
 def _view_conflict(args: argparse.Namespace) -> str | None:
@@ -1373,6 +1566,9 @@ def _window_error(args: argparse.Namespace) -> str | None:
 
 def _usage_error(args: argparse.Namespace) -> str | None:
     """The first flag misuse, or None."""
+    value_error = _value_conflict(args) or _change_date_error(args)
+    if value_error:
+        return value_error
     if args.board and not args.tickets:
         return "--board only applies to --tickets"
     if args.scan_seconds is not None and not args.tickets:
@@ -1410,11 +1606,12 @@ def _usage_error(args: argparse.Namespace) -> str | None:
             or args.unused
             or args.skills
             or args.sessions
+            or args.value
         )
     ):
         return (
-            "--json only applies to --friction, --prompts, --iterations, --subagents, --plugins, --unused, --skills"
-            " and --sessions"  # not to a view that overrides them
+            "--json only applies to --friction, --prompts, --iterations, --subagents, --plugins, --unused, --skills,"
+            " --sessions and --value"  # not to a view that overrides them
         )
     return _window_error(args)
 
@@ -1504,6 +1701,7 @@ def _report_view(
         (args.digest, lambda: _report_digest(args, capture, project_filter)),
         (args.tickets, lambda: _report_tickets(args, capture, project_filter, project_dir)),
         (args.sessions, lambda: _report_sessions(args, capture, project_filter)),
+        (args.value, lambda: _report_value(args, capture, project_filter, project_dir)),
         (args.prompts, lambda: _report_prompts(args, capture, project_filter)),
         (args.iterations, lambda: _report_iterations(args, capture, project_filter, project_dir)),
         (args.subagents, lambda: _report_subagents(args, capture, project_filter, project_dir)),
@@ -1694,7 +1892,7 @@ def main(argv: list[str] | None = None) -> int:
     report.add_argument(
         "--json",
         action="store_true",
-        help="with --friction, --prompts, --iterations, --subagents, --plugins, --unused, --skills or --sessions: print machine-readable output (--prompts: one JSON "
+        help="with --friction, --prompts, --iterations, --subagents, --plugins, --unused, --skills, --sessions or --value: print machine-readable output (--value: one JSON document with a row per session, the groups and the split; --prompts: one JSON "
         "document with full session and prompt ids; --iterations: one JSON document with the side requests split by "
         "kind, session and model; --subagents: one JSON document with a row per subagent type, its failed tool "
         "calls split by cause; --plugins: one JSON document with a list per block; --skills: one JSON document with the "
@@ -1706,6 +1904,20 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="one row per session: cost, tokens, cache share, models and effort, iterations, "
         "side-request share, peak context and compactions (overrides the other views)",
+    )
+    report.add_argument(
+        "--value",
+        action="store_true",
+        help="value signals beside each session's cost: failed calls per 100 by kind, repeated failing calls, "
+        "interrupted turns, permission-mode label, iterations and calls per prompt, grouped by model, subagent type "
+        "and size band, with coverage counts; friction, not quality, and no combined score; reads no window "
+        "(it cannot be combined with another view)",
+    )
+    report.add_argument(
+        "--change-date",
+        metavar="DATE",
+        help="with --value: split the sessions into before and at or after this UTC date (YYYY-MM-DD or "
+        "YYYY-MM-DDTHH:MM:SSZ), excluding the ones that span it, with the median and spread of each figure per side",
     )
     report.add_argument(
         "--prompts",

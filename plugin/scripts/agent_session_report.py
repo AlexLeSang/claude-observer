@@ -39,6 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
 import cache_misses as cm
 import decision_hints as dh
+import ledger_view as lv
 from agent_context_fill import (
     COMPACTION,
     Compaction,
@@ -426,6 +427,10 @@ class Session:
     native_agent_compactions: int = 0  # native subagent compactions: the miss block excuses one agent, the hints all
     facts: dh.CacheFacts = dataclasses.field(default_factory=dh.CacheFacts, repr=False, compare=False)
     misses: cm.Analysis = dataclasses.field(default_factory=cm.Analysis, repr=False, compare=False)
+    source: str = ""  # `otel` (an api_request event was seen), `plugin` (native steps only) or `ledger` (a stored row)
+    origin: dict[str, str] | None = None  # a ledger session: the origin each figure group was built from
+    end: str = ""  # a ledger session: `ended`, `killed` or `open`
+    unavailable: frozenset[str] = frozenset()  # a ledger session: the cells its row does not hold (never 0)
 
     def active_seconds(self, max_gap: float) -> float:
         """The sum of the gaps between consecutive request stamps that are at most `max_gap` seconds: the
@@ -535,6 +540,7 @@ class SessionReport:
     sessions: list[Session]
     unreadable: int = 0
     mirrored: int = 0
+    ledger: lv.LedgerSessions | None = None  # set by `with_ledger`: what the ledger gave and could not give
 
     @property
     def uncosted(self) -> int:
@@ -616,7 +622,9 @@ def build_report(capture: Capture) -> SessionReport:
     peaks: dict[str, list[Sample]] = {}
     for sample in capture.samples:
         peaks.setdefault(sample.session, []).append(sample)
+    eventful = {r.session for r in capture.requests if r.event}
     for session in sessions.values():
+        session.source = "otel" if session.session in eventful else "plugin"
         session.hook_label = hook_prompt_label(session.session, capture.you_should_know)
         peak = peak_of(peaks.get(session.session, []))
         session.peak_context = None if peak is None else peak.percent
@@ -630,6 +638,78 @@ def build_report(capture: Capture) -> SessionReport:
         )
     ordered = sorted(sessions.values(), key=lambda s: (instant_key(s.last), s.session), reverse=True)
     return SessionReport(ordered, capture.unreadable, capture.mirrored)
+
+
+# --- ledger sessions ------------------------------------------------------------------
+
+# Row field -> the cell it feeds; a cell whose field the row lacks (an older writer) is unavailable, never 0.
+_ROW_CELLS = {
+    "cost_micro": "cost",
+    "tokens": "tokens",
+    "iterations": "iterations",
+    "sub_iterations": "sub",
+    "side_requests": "side",
+    "side_cost_micro": "side_cost",
+    "models": "models",
+    "efforts": "efforts",
+    "compactions": "compact",
+}
+# Cells no row can fill: the hook-prompt share is not stored, and the row keeps the peak in tokens, not as a fill.
+_NEVER_STORED = ("hook_cost", "peak")
+
+
+def session_from_row(row: dict[str, Any]) -> Session:
+    """A `Session` built from a validated ledger row (`rollup_ledger.read_ledger`); a field the row lacks is named in
+    `unavailable`, and the table and the document print it as `-` / null."""
+    tokens: dict[str, int] = row.get("tokens") or {}
+    session = Session(
+        row["session"],
+        first=row.get("first") or "",
+        last=row.get("last") or "",
+        requests=row["requests"],
+        iterations=row.get("iterations", 0),
+        sub_iterations=row.get("sub_iterations", 0),
+        side_requests=row.get("side_requests", 0),
+        cost=row.get("cost_micro", 0) / 1e6,
+        side_cost=row.get("side_cost_micro", 0) / 1e6,
+        uncosted=row.get("uncosted", 0),
+        fresh=tokens.get("fresh", 0),
+        output=tokens.get("output", 0),
+        cache_read=tokens.get("cache_read", 0),
+        cache_creation=tokens.get("cache_creation", 0),
+        models=Counter(row.get("models") or {}),
+        efforts=Counter(row.get("efforts") or {}),
+        compactions=row.get("compactions", 0),
+        subagent_compactions=row.get("subagent_compactions", 0),
+        sub_cost=row.get("sub_cost_micro", 0) / 1e6,
+    )
+    session.source = lv.LEDGER
+    session.origin = {str(group): str(origin) for group, origin in sorted((row.get("sources") or {}).items())}
+    session.end = row["end"]
+    session.unavailable = frozenset([*(cell for field, cell in _ROW_CELLS.items() if field not in row), *_NEVER_STORED])
+    return session
+
+
+def with_ledger(report: SessionReport, found: lv.LedgerSessions) -> SessionReport:
+    """`report` with the ledger sessions added, newest first like the raw ones. The raw sessions are not touched."""
+    added: list[Session] = []
+    kept: list[dict[str, Any]] = []
+    for row in found.rows:
+        try:
+            added.append(session_from_row(row))
+        except (OverflowError, TypeError):  # a row the validator let through
+            continue
+        kept.append(row)
+    if len(kept) != len(found.rows):
+        found = dataclasses.replace(found, rows=tuple(kept), skipped=found.skipped + len(found.rows) - len(kept))
+    ordered = sorted([*report.sessions, *added], key=lambda s: (instant_key(s.last), s.session), reverse=True)
+    return dataclasses.replace(report, sessions=ordered, ledger=found)
+
+
+def source_counts(sessions: list[Session]) -> dict[str, int]:
+    """Sessions per source label, in the order the legend names them."""
+    counts = Counter(s.source or "plugin" for s in sessions)
+    return {label: counts[label] for label in ("otel", "plugin", "ledger") if counts[label]}
 
 
 # --- formatting --------------------------------------------------------------------
@@ -662,22 +742,25 @@ LEGEND = [
 
 
 def _row(session: Session) -> list[str]:
+    def cell(name: str, text: str) -> str:
+        return NONE if name in session.unavailable else text
+
     return [
         tr.session_label(session.session),
         tr.when_label(session.first),
         f"{session.requests:,}",
-        f"{session.iterations:,}",
-        f"{session.sub_iterations:,}",
-        format_cost(session),
-        as_int(session.tokens),
-        format_percent(session.cache_percent, 1),
-        format_percent(session.side_request_share),
-        format_percent(session.side_cost_share),
-        format_percent(session.hook_cost_share, 1),
-        format_percent(session.peak_context),
-        f"{session.compactions:,}",
-        _short(session.models),
-        _short(session.efforts),
+        cell("iterations", f"{session.iterations:,}"),
+        cell("sub", f"{session.sub_iterations:,}"),
+        cell("cost", format_cost(session)),
+        cell("tokens", as_int(session.tokens)),
+        cell("tokens", format_percent(session.cache_percent, 1)),
+        cell("side", format_percent(session.side_request_share)),
+        cell("side_cost", format_percent(session.side_cost_share)),
+        cell("hook_cost", format_percent(session.hook_cost_share, 1)),
+        cell("peak", format_percent(session.peak_context)),
+        cell("compact", f"{session.compactions:,}"),
+        cell("models", _short(session.models)),
+        cell("efforts", _short(session.efforts)),
     ]
 
 
@@ -686,6 +769,7 @@ def _summed(sessions: list[Session]) -> Session:
     total = Session("")
     costed = 0
     for s in sessions:
+        total.unavailable |= s.unavailable  # a figure any row lacks is unknown in the total, never a sum short of it
         total.requests += s.requests
         total.iterations += s.iterations
         total.sub_iterations += s.sub_iterations
@@ -786,10 +870,21 @@ def _miss_block(sessions: list[Session], shown: list[Session]) -> list[str]:
     ]
 
 
+def _ledger_notes(report: SessionReport, raw: list[Session]) -> list[str]:
+    """The Notes lines about the ledger: what it could not give, which rows are a floor, and which blocks skip them."""
+    lines = []
+    if len(raw) != len(report.sessions):
+        lines.append("  the hook-prompt, decision-hint and cache-miss blocks cover the sessions still in the capture")
+    note = None if report.ledger is None else lv.status_note(report.ledger, any_session=bool(report.sessions))
+    return [*lines, f"  {note}"] if note else lines
+
+
 def format_report(report: SessionReport, limit: int | None = None) -> str:
     sessions = report.sessions
+    ledger_note = None if report.ledger is None else lv.status_note(report.ledger, any_session=bool(sessions))
     if not sessions:
-        return with_unreadable("No model requests found.", report.unreadable)
+        text = with_unreadable("No model requests found.", report.unreadable)
+        return f"{text}\n  {ledger_note}" if ledger_note else text
     shown = sessions[: limit or DEFAULT_SESSION_LIMIT]
     rows = [*(_row(s) for s in shown), _total_row(sessions)]
     table = format_table(HEADER, rows, left=1, text=(1, 13, 14))
@@ -801,15 +896,20 @@ def format_report(report: SessionReport, limit: int | None = None) -> str:
         [
             f"Per-session summary (one row per session, most recent first{older}; total covers every session)",
             *table,
+            lv.sessions_legend(source_counts(sessions), len(table[0])),
             *LEGEND,
         ]
     ]
-    hook = _hook_block(sessions)
+    raw = [s for s in sessions if s.source != lv.LEDGER]
+    raw_shown = [s for s in shown if s.source != lv.LEDGER]
+    hook = _hook_block(raw)
     if hook:
         blocks.append(hook)
-    blocks.append(_hint_block(sessions, shown))
-    blocks.append(_miss_block(sessions, shown))
+    if raw:
+        blocks.append(_hint_block(raw, raw_shown))
+        blocks.append(_miss_block(raw, raw_shown))
     notes = []
+    notes.extend(_ledger_notes(report, raw))
     if report.uncosted:
         notes.append(f"  {plural(report.uncosted, 'request')} without cost (left out of cost)")
     if any(s.peak_context is None for s in sessions):
@@ -840,8 +940,24 @@ def _ranked(names: Counter[str]) -> list[dict[str, Any]]:
     return [{"name": name, "requests": count} for name, count in sorted(names.items(), key=lambda i: (-i[1], i[0]))]
 
 
+# The cell of `Session.unavailable` -> the document keys it nulls.
+_JSON_CELLS = {
+    "iterations": ("iterations",),
+    "sub": ("subagent_iterations",),
+    "cost": ("cost",),
+    "tokens": ("tokens", "cache_percent"),
+    "side": ("side_request_percent",),
+    "side_cost": ("side_cost_percent",),
+    "hook_cost": ("hook_cost_percent",),
+    "peak": ("peak_context_percent",),
+    "compact": ("compactions",),
+    "models": ("models",),
+    "efforts": ("efforts",),
+}
+
+
 def _session_json(session: Session) -> dict[str, Any]:
-    return {
+    document: dict[str, Any] = {
         "session": text_of(session.session, cut=False),
         "started": session.first or None,
         "requests": session.requests,
@@ -857,15 +973,22 @@ def _session_json(session: Session) -> dict[str, Any]:
         "compactions": session.compactions,
         "models": _ranked(session.models),
         "efforts": _ranked(session.efforts),
+        "source": session.source or "plugin",
+        "origin": session.origin,
+        "end": session.end or None,
     }
+    for cell, keys in _JSON_CELLS.items():  # a figure the ledger row does not hold is null, never 0
+        if cell in session.unavailable:
+            document.update(dict.fromkeys(keys))
+    return document
 
 
 def _total_json(sessions: list[Session]) -> dict[str, Any]:
     """The text's total row: every session, with its own cells left out (started, peak, models, efforts)."""
     document = _session_json(_summed(sessions))
-    for key in ("session", "started", "peak_context_percent", "models", "efforts"):
+    for key in ("session", "started", "peak_context_percent", "models", "efforts", "source", "origin", "end"):
         del document[key]
-    return {"sessions": len(sessions), **document}
+    return {"sessions": len(sessions), "sources": source_counts(sessions), **document}
 
 
 def _hook_json(sessions: list[Session]) -> list[dict[str, Any]]:
@@ -945,6 +1068,8 @@ def report_json(
     text prints `-`. `window` (the `--since`/`--until` as written and the undated count) is carried as given."""
     sessions = report.sessions
     shown = sessions[: limit or DEFAULT_SESSION_LIMIT]
+    raw = [s for s in sessions if s.source != lv.LEDGER]
+    raw_shown = [s for s in shown if s.source != lv.LEDGER]
     return {
         "view": "sessions",
         "message": None if sessions else "No model requests found.",
@@ -955,9 +1080,11 @@ def report_json(
             "rows": [_session_json(s) for s in shown],
         },
         "total": _total_json(sessions) if sessions else None,
-        "hook_prompts": _hook_json(sessions),
-        "decision_hints": _hints_json(sessions, shown) if sessions else None,
-        "cache_misses": _misses_json(sessions, shown) if sessions else None,
+        "sources": source_counts(sessions),
+        "ledger": None if report.ledger is None else lv.status_json(report.ledger),
+        "hook_prompts": _hook_json(raw),
+        "decision_hints": _hints_json(raw, raw_shown) if raw else None,
+        "cache_misses": _misses_json(raw, raw_shown) if raw else None,
         "uncosted_requests": report.uncosted,
         "sessions_without_peak_context": sum(s.peak_context is None for s in sessions),
         "subagent_compactions": sum(s.subagent_compactions for s in sessions),

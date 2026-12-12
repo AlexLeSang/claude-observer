@@ -68,6 +68,8 @@ from agent_usage_report import first_key, instant_key
 from safe_name import clean_name
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from agent_telemetry import ProjectFilter
 
 NONE = sr.NONE
@@ -196,17 +198,19 @@ def _native(out: Capture, record: dict[str, Any], kind: str) -> None:
         )
 
 
-def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> Capture:
-    """The fixed context records, main-loop first requests and the sessions that
-    pass `project_filter`; native records are filtered by their session."""
+def capture_fold(
+    project_filter: ProjectFilter | None = None,
+) -> tuple[Callable[[dict[str, Any]], None], Callable[[int], Capture]]:
+    """`(take, finish)`: `take(record)` files one capture record; `finish(unreadable)` returns the capture, with the
+    count of capture lines that were not JSON objects. Lets one read of the capture feed several reports."""
     out = Capture()
-    skipped = tr.Skipped()
-    for record in tr.capture_records(capture, skipped):
+
+    def take(record: dict[str, Any]) -> None:
         kind = record.get("kind")
         if kind in (*FIXED_KINDS, "step"):
             if project_filter is None or project_filter.keep({"session.id": record.get("session")}):
                 _native(out, record, kind)
-            continue
+            return
         for name, attrs in tr.iter_log_events(record.get("payload")):
             if name != tr.API_REQUEST or attrs.get("query_source") not in MAIN_SOURCES:
                 continue
@@ -215,11 +219,25 @@ def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> 
             request = sr.api_request_of(attrs)
             raw = out.session(request.session)
             raw.requests.append(_request(request.timestamp, [request.tokens[0], 0.0, *request.tokens[2:]]))
-    for raw in out.sessions.values():
-        first = baseline(raw)
-        raw.requests = [first] if first else []
-    out.unreadable = skipped.lines
-    return out
+
+    def finish(unreadable: int) -> Capture:
+        for raw in out.sessions.values():
+            first = baseline(raw)
+            raw.requests = [first] if first else []
+        out.unreadable = unreadable
+        return out
+
+    return take, finish
+
+
+def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> Capture:
+    """The fixed context records, main-loop first requests and the sessions that
+    pass `project_filter`; native records are filtered by their session."""
+    take, finish = capture_fold(project_filter)
+    skipped = tr.Skipped()
+    for record in tr.capture_records(capture, skipped):
+        take(record)
+    return finish(skipped.lines)
 
 
 # --- aggregation -----------------------------------------------------------------

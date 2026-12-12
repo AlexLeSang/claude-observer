@@ -111,6 +111,7 @@ REPORT_VIEWS = frozenset(
         "prompts",
         "personas",
         "friction",
+        "value",
     }
 )
 PROVENANCES = frozenset({"@inline", "@builtin"})

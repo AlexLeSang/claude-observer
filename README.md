@@ -37,7 +37,7 @@ Without a ref, `marketplace add` follows the repository's default branch, `stabl
 versions only (`main` is development). To pin a release or pick a branch, add a ref after `#`:
 
 ```bash
-claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.8.0
+claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.9.0
 ```
 
 Update with `claude plugin update usage-observer@usage-observer`, then `/reload-plugins`.
@@ -137,13 +137,14 @@ The views are:
 | `subagents` | Usage per subagent type: tokens, cost, iterations, tool use |
 | `prompts` | Costliest prompts with the cost of the subagents each one dispatched rolled up; subagent cost that cannot be tied to a prompt is shown apart, with coverage |
 | `friction` | Failing hook executions per hook and recurring tool error signatures (names and error kinds, never error text); transcripts name the plugin behind a failed hook run |
-| `models` | Model and effort comparison: iterations, output tokens, cost, stop reasons |
+| `models` | Model and effort comparison: iterations, output tokens, cost, stop reasons; for sessions whose capture records are gone, the rollup ledger's per-pair figures in a separate "Ledger floor" block, never added to the table |
 | `tickets` | Cost per ticket; needs a task board of Markdown files in the project (`plugin/README.md` names the folder); without one it exits 3 with a message saying so |
 | `context` | Context fill over time and what each compaction re-created |
 | `fixed-context` | What every request carries before your prompt: system prompt, tools, attachments |
 | `skills` | Skill activations and each skill's load overhead |
 | `plugins` | Loaded plugins, session cost with and without each, hook overhead |
-| `digest` | A Markdown summary of the last 7 days, printed to the terminal |
+| `value` | Friction signals beside each session's cost: failed calls per 100 by kind, repeated failing calls, interrupted turns and a permission-mode label, grouped by model, subagent type and size band, with an optional before/after split at a date (`--change-date`). Friction, not quality: no score, no command text or path |
+| `digest` | A Markdown summary of the last 7 days, printed to the terminal; it also counts sessions whose capture records are gone, from the rollup ledger |
 
 Quota pace is a separate script: `python3 -B <plugin root>/scripts/quota_report.py --pace` shows, per rate-limit
 window, the percent used next to the percent of the window that has elapsed, from the latest reading on this
@@ -151,7 +152,7 @@ machine (`scripts/quota_latest.py` prints that reading with its age). For the fi
 line, "at this pace you reach N% at reset / 100% at HH:MM UTC", labelled as arithmetic and not a prediction, with the
 backtest result printed beside it: on 37 five-hour windows no method beat assuming no growth, and this pace overshot.
 
-The same views are flags of `python3 -B <plugin root>/scripts/agent_telemetry.py report` (`--sessions`, `--prompts`, `--friction`; `--json` applies to `--plugins`, `--subagents`, `--skills`, `--sessions`, `--friction`, `--prompts`, `--iterations` and `--unused` only; `--sessions --json` must be the only view given, and `--tickets --json` and `--digest --json` exit 2).
+The same views are flags of `python3 -B <plugin root>/scripts/agent_telemetry.py report` (`--sessions`, `--prompts`, `--friction`, `--value`; `--json` applies to `--plugins`, `--subagents`, `--skills`, `--sessions`, `--friction`, `--prompts`, `--iterations`, `--unused` and `--value` only; `--sessions --json` must be the only view given, and `--tickets --json` and `--digest --json` exit 2).
 
 `personas` is an older name of `subagents` and gives the same output. The first output line names the capture each number came from. A line saying `--all-projects reads every
 project's data in the capture` only means no project label was found, so the whole file is read; the file is
@@ -221,7 +222,7 @@ Fixed context per session (most recent first; 2 older sessions not shown, raise 
 
 <!-- example: digest -->
 ```text
-project filter: demo-app -- kept 156 by label, 284 by session; dropped 0
+project filter: demo-app -- kept 78 by label, 142 by session; dropped 0
 # Usage digest: 2026-10-01 00:00 UTC to 2026-10-08 00:00 UTC
 
 Generated <time of the run>.
@@ -233,6 +234,7 @@ Generated <time of the run>.
 - Side requests: 0% of requests, 0% of cost
 - Models (loop requests): `sonnet-5-5`, `haiku-4-5`, `opus-5-5`; effort: `medium`, `high`, `low`
 - Compactions: 1
+- sources: otel (7 sessions)
 
 ## Costliest sessions (top 5 of 7)
 
@@ -280,7 +282,11 @@ The checks:
 - the capture file: present, mode, writable, age;
 - that git ignores the capture;
 - whether the session is a cloud session or WSL, where the plugin captures nothing;
-- whether the capture still holds any content or identity attributes (counts only).
+- whether the capture still holds any content or identity attributes (counts only);
+- disk use at the write rate of the last 7 days or more (the line names the days), and whether the age limit or the rotated-file cap deletes first
+  (`info` only; it shows the default 365 days and 100 files, not your plugin options).
+- whether data is deleted within 10 days and its sessions are not all in the rollup ledger (`data-loss`: the oldest
+  Claude Code transcript, the oldest capture file by age and by the file cap), with the fix named; it deletes nothing.
 
 Then it builds the excerpt: a copy of the end of your capture, scrubbed and checked again, cut down to shape
 and failure information (record counts, the Claude Code version, models, the latest records with numeric and
@@ -308,9 +314,16 @@ happy with every line. The `--keep` flag leaves the scrubbed, unprojected workin
   nothing else of the prompt. Identity attributes of the mirrored events (email,
   account and organization ids, repository owner, name and URL) are dropped by name.
 - **Where it goes.** `logs/agent-telemetry.mod.jsonl` in the project's main checkout, created mode 0600 in a
-  0700 directory, rotated by size and pruned by age. If git does not already ignore it, the plugin adds it to
-  the repository's local `.git/info/exclude` (never a tracked file). Change the path with the `capture`
-  plugin option.
+  0700 directory, rotated at 100 MiB. A rotated file is deleted once its newest record is 365 days old (the
+  `retentionDays` option, `0` for no age limit), and at most 100 rotated files are kept, about 10.5 GB (the
+  `backups` option, `0` for no cap). If git does not already ignore it, the plugin adds it to the repository's
+  local `.git/info/exclude` (never a tracked file). Change the path with the `capture` plugin option.
+- **The rollup ledger.** Next to the capture, `agent-telemetry.rollup.jsonl` keeps one row per session after the
+  capture is deleted, with its open sidecar `agent-telemetry.rollup.open.jsonl`. A row holds names and counts
+  only: session id, project label, model, effort, subagent type, plugin names, the error types of failed calls, token and request
+  counts, cost and UTC times, and per model and effort the loop iterations, output tokens, cost and stop reasons;
+  no prompt, path, command, error text or identity attribute. Both files are 0600 and kept out of git like the
+  capture.
 - **One file outside the project.** The newest rate-limit reading (percentages and reset times only: no session,
   project, path, hostname, username, email or text) is also written to `~/.claude/observer/quota-latest.json`,
   mode 0600, one per machine, with a `quota-latest.json.lock` sidecar. `scripts/quota_latest.py` and
@@ -321,8 +334,8 @@ happy with every line. The `--keep` flag leaves the scrubbed, unprojected workin
   regular file). The views in the table above and `report --sessions`, `--prompts` and `--friction` print counts and names
   (the runner's first line also names the capture file's path), never prompt text, tool input or output, or error text.
   The exception is `report --failures`: it joins failed tool calls to the transcripts and prints each call's tool
-  input and error text, so treat its output like session text. `--reasoning` reads transcripts too but
-  prints counts only (`--tools` reads only the capture). None of these sends anything anywhere.
+  input and error text, so treat its output like session text. `--reasoning` and `--value` read transcripts too but
+  print counts and labels only (`--tools` reads only the capture). None of these sends anything anywhere.
 - **The status line and the alerts read during the session.** After a model step the plugin reads the end of the
   session transcript (and a subagent's own transcript) with `tail -c`, only to find the cache lifetime of the last
   response; it keeps just `5m`, `1h` or `unknown`, and the text read is not stored, logged or written. At session
@@ -382,6 +395,21 @@ The full list of recorded attributes and what the plugin calls in Claude Code is
   and written every 5 seconds and at session end.
 - **Some sessions capture nothing:** cloud sessions, Desktop WSL sessions, claude.ai chat, and any machine without
   Python 3.10 or newer (see "Where the plugin does not run").
+- **History is bounded.** The capture keeps 365 days by default, fewer if the 100 rotated files fill first (at
+  about 100 MB a day that is about 105 days); the doctor prints which limit applies at your write rate. Older
+  sessions survive only as names and counts in the rollup ledger. Views that read session transcripts lose them
+  sooner: Claude Code deletes transcripts after its `cleanupPeriodDays` setting (30 days by default); raise it to
+  keep them longer.
+- **Data-loss warning.** When less than 10 days are left before Claude Code deletes the oldest transcript, or the
+  capture deletes its oldest file by age or by the file cap, and the sessions in it are not all in the rollup
+  ledger, the doctor's `data-loss` line says so. The session-start notice (shown at most once a day) and one `Data
+  loss` line on the `/observer` pane say it too. If no settings file sets `cleanupPeriodDays`, Claude Code deletes
+  transcripts after 30 days and the warning counts at 30 and says so (when a transcript exists); a setting it
+  cannot read gives an `unknown` line, never a guess. Of the managed settings only the one documented file
+  (`/etc/claude-code/managed-settings.json` on Linux) is read: a `managed-settings.d` drop-in directory, the macOS
+  configuration profile and the Windows registry are not, so a `cleanupPeriodDays` set only there is not seen and the
+  default of 30 counts. It names the fix: raise `cleanupPeriodDays`, `retentionDays` or
+  `backups`, or run the rollup backfill. It prints no path or session id and deletes nothing.
 - **Platforms:** Linux first. macOS and Windows are not tested.
 - **One machine, one project at a time.** The capture lives in each project's own `logs/`; nothing combines
   machines or teammates.
@@ -435,10 +463,18 @@ and effort, with all data kept in the project's own `logs/`.
   the 5-hour window.
 - [codeburn](https://github.com/getagentseal/codeburn) and
   [Splunk token-meter](https://github.com/splunk/token-meter): local tools for cost across several coding agents (codeburn's desktop and menu bar apps send anonymous telemetry by default; its CLI sends nothing).
+- [cc-token-usage](https://github.com/LokiQ0713/cc-token-usage): a local CLI and HTML dashboard over transcripts, with
+  efficiency figures such as output ratio and cost per turn.
+- [Vibe Coding Tracker](https://github.com/Mai0313/VibeCodingTracker): a local TUI and CLI for tokens and cost across
+  several coding agents (release builds check for and install updates in the background; `VCT_OFFLINE=1` turns that off).
+- [ai-usage-mcp](https://github.com/MohitBansal321/ai-usage-mcp): a local MCP server and CLI that prices prompt-cache
+  breaks, keeps history past Claude Code's transcript cleanup in a local database, and checks its figures with a second,
+  independent reader.
 - [claude-code-otel](https://github.com/ColeMurray/claude-code-otel),
-  [Dash0](https://github.com/dash0hq/dash0-agent-plugin) and
-  [Opik](https://github.com/comet-ml/opik-claude-code-plugin): send traces or metrics to an observability
-  backend rather than keeping local files.
+  [Dash0](https://github.com/dash0hq/dash0-agent-plugin),
+  [Opik](https://github.com/comet-ml/opik-claude-code-plugin) and
+  [Langfuse](https://langfuse.com/resources/engineering/claude-code-usage-cost-tracking): send traces or metrics to an
+  observability backend rather than keeping local files.
 
 Claude Code's own `/usage` (last 24 hours or 7 days), `/context` (the current session) and `/insights`
 (recent sessions) are the baseline; claude-observer keeps a longer, per-project history.

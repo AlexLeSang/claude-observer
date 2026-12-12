@@ -31,6 +31,7 @@ import {
 import { applyMeasure, applySkill, applyStep, applyTool, emptyLive } from './live'
 import type { Feed } from './feed'
 import { registerPanel, setProjectPaths } from './panel'
+import { lossNotice } from './lossNotice'
 import { MIN_PYTHON, findPython, pythonNames } from './python'
 import {
   IDENTITY_ATTRIBUTES,
@@ -58,6 +59,7 @@ import {
   type ObserverRecord,
 } from './records'
 import { pushCapped, requeueCapped } from './buffer'
+import { appendFlags, DEFAULT_BACKUPS, DEFAULT_RETENTION_DAYS, wholeOption } from './appendArgs'
 
 const FLUSH_MS = 5000
 // $.store is shared by every session on the machine, so the key names the capture.
@@ -80,6 +82,11 @@ const APPENDER_SCRIPTS = [
   'instant_util.py',
   'safe_name.py',
   'regular_file.py',
+  'rollup_ledger.py',
+  'otlp_values.py',
+  'agent_tool_report.py',
+  'transcript_iterator.py',
+  'project_groups.py',
 ]
 // The appender's one-line notice that git may still list the capture (it could not write .git/info/exclude).
 // Both notice patterns are tested against one line at a time, without the multiline flag: `^` and `$` there also match
@@ -99,14 +106,16 @@ const REPROBE_MS = 60000
 // All session.end hooks share one short wall-clock bound (1.5 s by default).
 const END_MARGIN_MS = 250
 const MIN_END_TIMEOUT_MS = 200
-// The final flush's append is cut at its timeout, and a cut after the write requeues a batch that is already on
-// disk. The appender's exclude step (up to 1 s of its helper's calls) gets the timeout less this margin for the
-// interpreter start and the write; 0 skips it, and the next session's flush does it instead.
-const EXCLUDE_MARGIN_MS = 700
+// An append is cut at its timeout, and a cut after the write requeues a batch that is already on disk. So every
+// flush tells the appender when its rollup and git-exclude steps must end (appendFlags: the timeout less
+// ROLLUP_MARGIN_MS and EXCLUDE_MARGIN_MS); the exclude step also keeps its own 1 s cap.
 // A record waits this long for its session's announce; a hung engine call must not hold every later one.
 const ANNOUNCE_WAIT_MS = 1000
 
 const buffer: ObserverRecord[] = []
+// The `retentionDays` and `backups` options, read at register (wholeOption: a bad value is the default).
+let retentionDays = DEFAULT_RETENTION_DAYS
+let backups = DEFAULT_BACKUPS
 const hookRuns = new HookRuns()
 const agentTypes = new Map<string, string>()
 // Ids $.agent.list() did not name (workflow agents, compaction and memory forks): see AgentMisses.
@@ -145,6 +154,10 @@ let probedAt = 0
 // The state scan reads an atom only where it is written: panel.tsx declares the same reference.
 const liveAtom = atom({ plugin: 'usage-observer', key: 'live' } as const, emptyLive())
 const announcedAtom = atom({ plugin: 'usage-observer', key: 'announced' } as const, {} as Record<string, string[]>)
+// The data-loss line the pane shows: panel.tsx declares the same reference.
+const lossAtom = atom({ plugin: 'usage-observer', key: 'loss' } as const, { line: undefined as string | undefined })
+// The project's main checkout, where loss_warning.py runs (set at session.start).
+let projectHome: string | undefined
 
 // The engine calls the feeds in alertEvents.ts and cacheEvents.ts make. The engine's scan follows `$` only
 // within a file, so each call is spelled here and the feeds get this object, never `$`.
@@ -324,12 +337,14 @@ function missingPython() {
 }
 
 // The interpreter missing is as loud as a failed write, and shown once with it.
-function warnOnce($: EngineInterface, kind: string, text: string) {
-  if (warned.has(kind)) return
+// Returns true when the toast was handed to the engine now, false when this kind was already shown in this process.
+// $.ui.toast is fire and forget: it returns nothing and the engine drops a refused one itself, later (the host logs
+// "$.ui.toast dropped"), so a refusal cannot be seen from here and counts as handed over.
+function warnOnce($: EngineInterface, kind: string, text: string): boolean {
+  if (warned.has(kind)) return false
   warned.add(kind)
-  // $.ui.toast is fire and forget: it returns nothing and the engine drops a refused one itself (the
-  // host logs "$.ui.toast dropped"), so a policy that refuses it cannot break the session from here.
   $.ui.toast(`usage-observer: ${text}`)
+  return true
 }
 
 // A call of the plugin's own was refused or failed (an organisation policy mod can refuse any mods call):
@@ -412,7 +427,7 @@ async function flushNow($: EngineInterface, timeoutMs: number, isFinal: boolean,
         `${$.plugin.root}/scripts/mod_capture_append.py`,
         '--out',
         capturePath,
-        ...(isFinal ? ['--exclude-budget', (Math.max(0, appendMs - EXCLUDE_MARGIN_MS) / 1000).toFixed(3)] : []),
+        ...appendFlags(appendMs, retentionDays, backups),
       ],
       { stdin, timeoutMs: appendMs },
     )
@@ -464,6 +479,22 @@ async function checkInstall($: EngineInterface, path: string) {
   }
 }
 
+// Asks loss_warning.py in the background (never awaited by session.start) and keeps its line for the pane. The toast is
+// at most once a day (lossNotice). Any failure is no line.
+async function checkLoss($: EngineInterface, path: string, home: string) {
+  if (python === undefined) return
+  const line = await lossNotice(
+    {
+      run: (argv, options) => $.process.run(argv, options),
+      store: { get: key => $.store.get(key), set: (key, value) => $.store.set(key, value) },
+      toast: text => warnOnce($, 'data-loss', text),
+      now: () => Date.now(),
+    },
+    { python, root: $.plugin.root, home, capture: path, retentionDays, backups },
+  )
+  await update($, lossAtom, () => ({ line }))
+}
+
 async function agentType($: EngineInterface, agentId: string | undefined) {
   if (agentId === undefined) return undefined
   if (!agentTypes.has(agentId) && !agentMisses.isRecent(agentId)) {
@@ -502,6 +533,8 @@ async function isCloudSession($: EngineInterface) {
 
 export const register: Register = (on, options) => {
   const captureOption = String(options.capture ?? 'logs/agent-telemetry.mod.jsonl')
+  retentionDays = wholeOption(options.retentionDays, DEFAULT_RETENTION_DAYS)
+  backups = wholeOption(options.backups, DEFAULT_BACKUPS)
 
   registerPanel(on)
   registerAlerts(on, options)
@@ -543,7 +576,8 @@ export const register: Register = (on, options) => {
     }
     try {
       capturePath = await resolveCapture($, captureOption)
-      setProjectPaths({ home: await resolveHome($), capture: capturePath })
+      projectHome = await resolveHome($)
+      setProjectPaths({ home: projectHome, capture: capturePath })
       startInfo = { interactive: e.isInteractive, surface: e.surface }
       await announce($)
       await alertLoadCalibration(feedOf($), dirOf(capturePath))
@@ -571,6 +605,12 @@ export const register: Register = (on, options) => {
     try {
       // The interpreter checkInstall found, so the spend call adds no probe of its own.
       if (capturePath !== undefined) await cacheLoadSpend(feedOf($), { python, root: $.plugin.root, capture: capturePath, dir: dirOf(capturePath) })
+    } catch {
+      // Observation only.
+    }
+    try {
+      // In the background: the start is not held by it, and a failure is no notice.
+      if (capturePath !== undefined && projectHome !== undefined) void checkLoss($, capturePath, projectHome).catch(() => undefined)
     } catch {
       // Observation only.
     }

@@ -23,6 +23,8 @@ Run from the project directory, with the absolute plugin path, unquoted:
 
 One line per check, each `ok`, `warn`, `fail`, `unknown` or `info` (a check that could not run is `unknown`, never `ok`), and the path of the excerpt file. Exit 0 means every check passed, 1 a `warn` or `fail`, 3 an `unknown`, 2 a bad argument. Quote the lines, say what each means, and say what to do about a `warn` or `fail`.
 
+The `ledger` check is `info` only: it counts the sessions the rollup ledger holds and names its oldest day. A ledger that is absent or unusable is said so; neither is a failure of the install.
+
 The `install-scope` checks name every install scope (user, project, local) that holds usage-observer for this project, with its version. The `install-scopes` check warns when the versions differ or one is older than the running install, because Claude Code may load the stale one while `claude plugin update` reports nothing to do. When it warns, each scope's check carries the command that fixes it (update, or uninstall that scope). The doctor never runs it: pass the commands on and let the user run them.
 
 ## The excerpt

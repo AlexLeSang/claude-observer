@@ -44,6 +44,8 @@ declare module 'claude-code' {
       announced: Record<string, string[]>
       // The pane's lines for the running subagents that have fired an alert. Not reseeded on SessionStart.
       alerts: { lines: string[] }
+      // The pane's one data-loss line (no path, no project name), or none.
+      loss: { line: string | undefined }
     }
   }
 }

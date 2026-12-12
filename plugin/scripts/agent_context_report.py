@@ -26,6 +26,7 @@ attribute (`user.*`, `organization.id`, `vcs.*`) or project label is printed.
 
 from __future__ import annotations
 
+import bisect
 import dataclasses
 import sys
 from pathlib import Path
@@ -197,13 +198,29 @@ class ContextReport:
     unreadable: int = 0
 
 
-def _next_request(compaction: Compaction, followers: list[Follower]) -> Follower | None:
-    later = [
-        f
-        for f in followers
-        if f.session == compaction.session and instant_key(f.timestamp) >= instant_key(compaction.timestamp)
-    ]
-    return min(later, key=lambda f: instant_key(f.timestamp), default=None)
+# One session's main-loop requests in time order: the sort keys, and the requests in the same order.
+FollowerIndex = dict[str, tuple[list[tuple[float, str]], list[Follower]]]
+
+
+def index_followers(followers: list[Follower]) -> FollowerIndex:
+    """Group `followers` by session and sort each group by `instant_key` once. The sort is stable, so requests
+    with an equal key keep capture order and the first of them is the one `_next_request` returns."""
+    groups: dict[str, list[Follower]] = {}
+    for follower in followers:
+        groups.setdefault(follower.session, []).append(follower)
+    index: FollowerIndex = {}
+    for session, group in groups.items():
+        ordered = sorted(group, key=lambda f: instant_key(f.timestamp))
+        index[session] = ([instant_key(f.timestamp) for f in ordered], ordered)
+    return index
+
+
+def _next_request(compaction: Compaction, index: FollowerIndex) -> Follower | None:
+    """The earliest main-loop request of the compaction's session at or after it, else None. `bisect_left` finds
+    the first key not below the compaction's, so a request stamped the same instant counts as later."""
+    keys, ordered = index.get(compaction.session, ([], []))
+    position = bisect.bisect_left(keys, instant_key(compaction.timestamp))
+    return ordered[position] if position < len(ordered) else None
 
 
 def build_report(capture: Capture) -> ContextReport:
@@ -222,7 +239,8 @@ def build_report(capture: Capture) -> ContextReport:
         fill.subagent_compactions = sub.get(fill.session, 0)
     ordered = sorted(sessions.values(), key=lambda s: (instant_key(s.last), s.session), reverse=True)
     # The next main-loop request only rebuilds the cache after a main-loop compaction.
-    recreations = [Recreation(c, _next_request(c, capture.followers)) for c in compactions if c.agent is None]
+    index = index_followers(capture.followers)
+    recreations = [Recreation(c, _next_request(c, index)) for c in compactions if c.agent is None]
     recreations.sort(key=lambda r: (instant_key(r.compaction.timestamp), r.compaction.session), reverse=True)
     return ContextReport(ordered, recreations, capture.left_out, capture.unreadable)
 

@@ -28,6 +28,13 @@ deep for Python's JSON parser (kept by the scrub and counted as unscrubbed) are 
 wrapped in the OTLP record (`_ATTRIBUTE_VALUE_DEPTH`): one that is too deep is dropped alone.
 Bad lines are skipped and counted on stderr;
 the exit code is 0 unless the arguments are wrong, so a malformed record never costs a batch.
+
+After the write, two timed steps share one clock started first thing in `main`: the rollup step folds the
+written records into the rollup ledger (`rollup_ledger.fold_batch`) until `--rollup-budget` seconds from that
+start, then the git-exclude step runs until `--exclude-budget` seconds from it, and never longer than its own
+ENSURE_BUDGET_SECONDS. Both flags are capped at MAX_DEADLINE_SECONDS. With no `--rollup-budget` the fold gets
+ENSURE_BUDGET_SECONDS from the start; with no `--exclude-budget` the exclude step gets its own 1 s. A step that is
+skipped or fails costs one stderr line, never the batch or the exit code.
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ import html
 import json
 import re
 import sys
+import time
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
@@ -48,6 +56,7 @@ from urllib.parse import unquote
 import agent_telemetry as at
 import capture_exclude
 import quota_latest
+import rollup_ledger
 from safe_name import _HIDDEN_RANGES as _SHARED_HIDDEN_RANGES
 
 if TYPE_CHECKING:
@@ -561,9 +570,13 @@ def otel_to_receiver_record(record: dict[str, Any]) -> dict[str, Any]:
     return wrapped
 
 
-def _clean_batch(batch: str) -> tuple[list[str], int, tuple[datetime, list[dict[str, Any]]] | None]:
-    """The cleaned lines of `batch`, how many lines were skipped, and its newest quota reading."""
+def _clean_batch(
+    batch: str,
+) -> tuple[list[str], list[dict[str, Any]], int, tuple[datetime, list[dict[str, Any]]] | None]:
+    """The cleaned lines of `batch`, the records they hold, how many lines were skipped, and its newest quota
+    reading."""
     out: list[str] = []
+    records: list[dict[str, Any]] = []
     skipped = 0
     newest: tuple[datetime, list[dict[str, Any]]] | None = None
     for line in batch.splitlines():
@@ -576,12 +589,18 @@ def _clean_batch(batch: str) -> tuple[list[str], int, tuple[datetime, list[dict[
                 continue
             if record.get("kind") == "otel":
                 record = otel_to_receiver_record(record)
-            out.append(json.dumps(clean_record(record)) + "\n")
+            cleaned = clean_record(record)
+            out.append(json.dumps(cleaned) + "\n")
+            records.append(cleaned)
             newest = _newer_reading(newest, record)
         except (ValueError, RecursionError):  # not JSON, or nested past the recursion limit
             skipped += 1
             continue
-    return out, skipped, newest
+    return out, records, skipped, newest
+
+
+# The one clock of the appender's timed steps (a test replaces it).
+_clock = time.monotonic
 
 
 def append_batch(
@@ -591,11 +610,16 @@ def append_batch(
     backups: int = at.DEFAULT_BACKUPS,
     retention_days: int = at.DEFAULT_RETENTION_DAYS,
     exclude_budget: float = capture_exclude.ENSURE_BUDGET_SECONDS,
+    *,
+    rollup_deadline: float | None = None,
+    exclude_deadline: float | None = None,
 ) -> int:
-    """Append every valid line of `batch` in one write; return how many. `exclude_budget` is the seconds the
-    git-exclude step may take afterwards (the final flush passes what its append timeout leaves)."""
+    """Append every valid line of `batch` in one write; return how many. Then fold the written records into the
+    rollup ledger until `rollup_deadline` (a `_clock` value; None: ENSURE_BUDGET_SECONDS from this call), then run
+    the git-exclude step for `exclude_budget` seconds, cut to what is left before `exclude_deadline` (None: no cut)."""
+    called = _clock()
     dropped_before = _dropped
-    out, skipped, newest = _clean_batch(batch)
+    out, records, skipped, newest = _clean_batch(batch)
     if skipped:
         print(f"mod_capture_append: skipped {skipped} bad line(s)", file=sys.stderr)
     if _dropped > dropped_before:
@@ -605,14 +629,33 @@ def append_batch(
         )
     if out:
         at.append_record(capture, "".join(out), max_bytes, backups, retention_days)
-        # After the write, so a slow or failing git never costs a batch; the warning (stderr, one line)
-        # is shown once by the plugin. Keeps the capture out of the user's `git add`.
-        warning = capture_exclude.ensure_excluded(capture, budget=exclude_budget)
-        if warning:
-            print(f"mod_capture_append: {warning}", file=sys.stderr)
+        # After the write, so a slow or failing step never costs a batch.
+        deadline = called + capture_exclude.ENSURE_BUDGET_SECONDS if rollup_deadline is None else rollup_deadline
+        skipped_rollup = rollup_ledger.fold_batch(capture, records, deadline, clock=_clock)
+        if skipped_rollup:
+            print(f"mod_capture_append: {skipped_rollup}", file=sys.stderr)
+        _exclude(capture, exclude_budget, exclude_deadline)
     if newest is not None:
         _write_latest(*newest)
     return len(out)
+
+
+def _exclude(capture: Path, budget: float, deadline: float | None) -> None:
+    """The git-exclude step: keeps the capture out of the user's `git add`. Its warning (stderr, one line) is shown
+    once by the plugin; a step with no time left is skipped with a line the plugin does not show."""
+    if deadline is not None:
+        budget = min(budget, deadline - _clock())
+        if budget <= 0:
+            print("mod_capture_append: exclude step skipped: out of time", file=sys.stderr)
+            return
+    warning = capture_exclude.ensure_excluded(capture, budget=budget)
+    if warning:
+        print(f"mod_capture_append: {warning}", file=sys.stderr)
+
+
+def _flag_seconds(raw: str) -> float:
+    """A `--rollup-budget` or `--exclude-budget` value: seconds in [0, MAX_DEADLINE_SECONDS], junk 0."""
+    return capture_exclude.parse_budget(raw, ceiling=capture_exclude.MAX_DEADLINE_SECONDS)
 
 
 def _newer_reading(
@@ -644,20 +687,34 @@ def _write_latest(observed: datetime, windows: list[dict[str, Any]]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    started = _clock()  # first: both flags count from the plugin's spawn, as its append timeout does
     parser = argparse.ArgumentParser(description="Append a batch of claude-observer plugin records to its capture.")
     parser.add_argument("--out", default=str(DEFAULT_MOD_CAPTURE), help="capture file")
     parser.add_argument("--max-bytes", type=int, default=at.DEFAULT_MAX_BYTES)
     parser.add_argument("--retention-days", type=int, default=at.DEFAULT_RETENTION_DAYS)
     parser.add_argument("--backups", type=int, default=at.DEFAULT_BACKUPS)
     parser.add_argument(
+        "--rollup-budget",
+        type=_flag_seconds,
+        default=None,
+        help="seconds from the start by which the rollup step ends (0 spools the batch for the next fold; default 1)",
+    )
+    parser.add_argument(
         "--exclude-budget",
-        type=capture_exclude.parse_budget,
-        default=capture_exclude.ENSURE_BUDGET_SECONDS,
-        help="seconds the git-exclude step may take after the write (0 skips it)",
+        type=_flag_seconds,
+        default=None,
+        help="seconds from the start by which the git-exclude step ends, itself at most 1 s (0 skips it)",
     )
     args = parser.parse_args(argv)
+    rollup = capture_exclude.ENSURE_BUDGET_SECONDS if args.rollup_budget is None else args.rollup_budget
     append_batch(
-        Path(args.out), sys.stdin.read(), args.max_bytes, args.backups, args.retention_days, args.exclude_budget
+        Path(args.out),
+        sys.stdin.read(),
+        args.max_bytes,
+        args.backups,
+        args.retention_days,
+        rollup_deadline=started + rollup,
+        exclude_deadline=None if args.exclude_budget is None else started + args.exclude_budget,
     )
     return 0
 

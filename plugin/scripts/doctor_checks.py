@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING
 import capture_exclude as ce
 import check_capture_content as ccc
 import excerpt_project as ep
-from agent_telemetry import rotated_captures
+from agent_telemetry import DEFAULT_BACKUPS, DEFAULT_MAX_BYTES, DEFAULT_RETENTION_DAYS, rotated_captures
 from capture_paths import default_plugin_capture, project_home
 from check_agent_telemetry_freshness import DEFAULT_MAX_AGE_HOURS
 from safe_name import printable_line
@@ -467,7 +467,7 @@ def check_git(capture: Path, budget: float = GIT_SECONDS, home: Path | None = No
     if isinstance(located, Result):
         return [located]
     top, rel = located
-    unignored = ce.unignored(top, [rel + suffix for suffix in ce.PROBE_SUFFIXES], deadline)
+    unignored = ce.unignored(top, ce.probes(rel), deadline)
     if unignored is None:
         return [Result("git-ignore", "unknown", "git check-ignore did not answer")]
     return [_ignore_line(top, rel, unignored, shown, deadline), _exclude_line(top, rel, rel not in unignored, deadline)]
@@ -604,6 +604,176 @@ def check_alert_calibration(capture: Path, now: float | None = None) -> Result:
     )
 
 
+# ---- plugin options ---------------------------------------------------------------------------------------------
+
+OPTION_MAX = 36500  # the largest `retentionDays` or `backups` value; appendArgs.ts MAX_OPTION, equal by test
+_OPTION_KEY = re.compile(r"usage-observer@[A-Za-z0-9._-]{1,64}", re.ASCII)
+_OPTION_DIGITS = re.compile(r"[0-9]{1,6}", re.ASCII)
+
+
+def _whole_option(value: object, default: int) -> tuple[int, bool]:
+    """(the value the plugin uses, whether it fell back to `default`). The plugin's `wholeOption`: a whole number from 0
+    to `OPTION_MAX`, or a string of one to six ASCII digits; anything else is the default. An unset option is the
+    default and is not a fallback."""
+    if value is None:
+        return default, False
+    number: object = value
+    if (isinstance(value, str) and _OPTION_DIGITS.fullmatch(value)) or (
+        isinstance(value, float) and value.is_integer()
+    ):
+        number = int(value)
+    if isinstance(number, int) and not isinstance(number, bool) and 0 <= number <= OPTION_MAX:
+        return number, False
+    return default, True
+
+
+def _saved_options(config: Path, project: Path) -> dict[str, object]:
+    """The `options` that `pluginConfigs` holds for a usage-observer key in the user, project and local settings files,
+    a later file over an earlier one. A file that cannot be read or has another shape adds nothing."""
+    saved: dict[str, object] = {}
+    for path in (
+        config / "settings.json",
+        project / ".claude" / "settings.json",
+        project / ".claude" / "settings.local.json",
+    ):
+        raw = _read_small(path)
+        try:
+            data = json.loads(raw) if raw is not None else None
+        except (ValueError, RecursionError):
+            continue
+        configs = data.get("pluginConfigs") if isinstance(data, dict) else None
+        for key, entry in configs.items() if isinstance(configs, dict) else ():
+            options = entry.get("options") if isinstance(entry, dict) else None
+            if _OPTION_KEY.fullmatch(str(key)) and isinstance(options, dict):
+                saved.update(options)
+    return saved
+
+
+def plugin_options(config: Path, project: Path) -> tuple[int, int, list[str]]:
+    """(`retentionDays`, `backups`, the names of the options that fell back to their default) as the plugin reads them."""
+    saved = _saved_options(config, project)
+    retention, retention_bad = _whole_option(saved.get("retentionDays"), DEFAULT_RETENTION_DAYS)
+    backups, backups_bad = _whole_option(saved.get("backups"), DEFAULT_BACKUPS)
+    fell = [name for name, bad in (("retentionDays", retention_bad), ("backups", backups_bad)) if bad]
+    return retention, backups, fell
+
+
+def check_options(config: Path, project: Path) -> Result:
+    """The `retentionDays` and `backups` values the plugin uses, from the settings files. An option whose saved value is
+    not a whole number from 0 to 36500 is named (`warn`): the plugin uses its default there. The bad value is never
+    printed."""
+    retention, backups, fell = plugin_options(config, project)
+    text = f"retentionDays {retention}, backups {backups}"
+    if fell:
+        return Result(
+            "options",
+            "warn",
+            f"{text}: the saved value of {' and '.join(fell)} is not a whole number from 0 to {OPTION_MAX}, "
+            "so the default is used",
+        )
+    return Result("options", "info", text)
+
+
+def _effective_options(config: Path | None) -> tuple[int, int]:
+    """(`retentionDays`, `backups`) for the checks that depend on them; the defaults without a config directory."""
+    if config is None:
+        return DEFAULT_RETENTION_DAYS, DEFAULT_BACKUPS
+    try:
+        retention, backups, _fell = plugin_options(config, Path.cwd())
+    except Exception:  # the `options` check says so; the others go on at the defaults
+        return DEFAULT_RETENTION_DAYS, DEFAULT_BACKUPS
+    return retention, backups
+
+
+# ---- disk estimate ----------------------------------------------------------------------------------------------
+
+
+def _gb(size: float) -> str:
+    return f"{size / 1e9:.1f} GB"
+
+
+def check_disk(
+    capture: Path,
+    now: float | None = None,
+    *,
+    retention_days: int = DEFAULT_RETENTION_DAYS,
+    backups: int = DEFAULT_BACKUPS,
+) -> Result:
+    """What the retention settings keep at the current write rate, and which limit deletes first: by age (a rotated
+    file older than `retention_days`) or by size (more than `backups` rotated files of about `DEFAULT_MAX_BYTES`).
+    Always `info`. The rate module is imported here, not at the top, so a fault in it is one `unknown` line."""
+    import rollup_ledger as rl  # noqa: PLC0415  (a late import: see the docstring)
+
+    measured = rl.write_rate(capture, time.time() if now is None else now)
+    if measured is None:
+        return Result("disk", "info", "no estimate: no capture file")
+    rate, span = measured
+    days = round(span / 86400)  # the average covers the time since the file that closed before the window, not 7 days
+    if rate <= 0:
+        return Result("disk", "info", f"no estimate: nothing written in the last {days} days")
+    head = (
+        f"about {rate / 1e6:.1f} MB a day over the last {days} days; at retention {retention_days} days"
+        f"{' (no age limit)' if retention_days == 0 else ''} and {backups} rotated files"
+        f"{' (no count cap)' if backups == 0 else ''}: "
+    )
+    cap = backups * DEFAULT_MAX_BYTES
+    need = retention_days * rate
+    if retention_days == 0 and backups == 0:
+        tail = "nothing is deleted, the capture grows"
+    elif retention_days == 0:
+        tail = f"size deletes first, after about {round(cap / rate)} days"
+    elif backups == 0:
+        tail = f"{retention_days} days hold about {_gb(need)}: age deletes first"
+    elif need <= cap:
+        tail = f"{retention_days} days hold about {_gb(need)}, under the {_gb(cap)} cap: age deletes first"
+    else:
+        tail = (
+            f"{retention_days} days would need about {_gb(need)}, over the {_gb(cap)} cap: size deletes first, "
+            f"after about {round(cap / rate)} days"
+        )
+    return Result("disk", "info", head + tail)
+
+
+def check_ledger(capture: Path) -> Result:
+    """One `info` line about the rollup ledger: how many sessions it holds, the oldest day, and that the report views
+    read it past transcript cleanup (`ledger_view.ledger_line`, the same line the pane prints). The module is imported
+    here, so a fault in it is one `unknown` line."""
+    import ledger_view as lv  # noqa: PLC0415  (a late import: see the docstring)
+
+    text = lv.ledger_line(capture)
+    return Result("ledger", "info", text.removeprefix("ledger: ").removeprefix("ledger "))
+
+
+def check_data_loss(
+    capture: Path,
+    config: Path,
+    project: Path,
+    project_dir: Path | None,
+    now: float | None = None,
+    *,
+    retention_days: int | None = None,
+    backups: int | None = None,
+) -> list[Result]:
+    """Whether Claude Code transcripts or the capture's files are deleted within `loss_warning.WARN_DAYS` days, and
+    whether their sessions are in the rollup ledger. The modules are imported here, so a fault in them is one
+    `unknown` line. No path and no session id is printed."""
+    import loss_warning as lw  # noqa: PLC0415  (a late import: see the docstring)
+    import rollup_ledger as rl  # noqa: PLC0415
+
+    lines = lw.assess(
+        time.time() if now is None else now,
+        capture,
+        project_dir,
+        rl.settings_scopes(project, config),
+        DEFAULT_RETENTION_DAYS if retention_days is None else retention_days,
+        DEFAULT_BACKUPS if backups is None else backups,
+        DEFAULT_MAX_BYTES,
+    )
+    if not lines:
+        return [Result("data-loss", "ok", f"nothing is deleted within {lw.WARN_DAYS} days")]
+    return [Result("data-loss", line.level, line.text) for line in lines]
+
+
 # ---- install scopes ---------------------------------------------------------------------------------------------
 
 _PLUGIN_KEY = re.compile(r"usage-observer@[A-Za-z0-9._-]{1,64}", re.ASCII)
@@ -731,6 +901,12 @@ def check_install_scopes(config: Path, project: Path, running: str | None) -> li
     return results
 
 
+def _transcript_dir() -> Path:
+    import agent_usage_report  # noqa: PLC0415  (the report module loads only here)
+
+    return agent_usage_report.default_project_dir()
+
+
 # ---- running ---------------------------------------------------------------------------------------------------
 
 
@@ -757,7 +933,18 @@ def run_checks(
     results += _guard("session", lambda: check_session(capture))
     results += _guard("content", lambda: check_content(capture))
     results += _guard("alert-calibration", lambda: check_alert_calibration(capture))
+    retention, backups = _effective_options(config)
     if config is not None:
+        results += _guard("options", lambda: check_options(config, Path.cwd()))
+    results += _guard("disk", lambda: check_disk(capture, retention_days=retention, backups=backups))
+    results += _guard("ledger", lambda: check_ledger(capture))
+    if config is not None:
+        results += _guard(
+            "data-loss",
+            lambda: check_data_loss(
+                capture, config, Path.cwd(), _transcript_dir(), retention_days=retention, backups=backups
+            ),
+        )
         results += _guard("install-scopes", lambda: check_install_scopes(config, home, running_plugin_version()))
     return results
 

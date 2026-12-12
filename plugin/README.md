@@ -28,10 +28,12 @@ Claude Code itself emits, mirrored.
   `~/.claude/observer/quota-latest.json` (mode 0600; account percentages and reset times only, no session, project
   or path). `scripts/quota_latest.py` prints it with its age and a `fresh`, `stale` or `reset` state per window, and
   `scripts/quota_report.py --pace` shows used % against elapsed %. Neither runs `claude` or opens a socket.
-- **Local only.** The plugin makes no network call. Besides the capture it writes the one quota file named above and its `quota-latest.json.lock` sidecar. It appends to
+- **Local only.** The plugin makes no network call. Besides the capture and its rollup ledger it writes the one quota file named above and its `quota-latest.json.lock` sidecar. It appends to
   `logs/agent-telemetry.mod.jsonl` under the project's main checkout (change it with the `capture`
-  plugin option). The file is created mode 0600 in a 0700 directory, rotated by size and pruned by
-  age. If git does not already ignore it, the plugin adds it to the repository's local
+  plugin option). The file is created mode 0600 in a 0700 directory, rotated at 100 MiB and pruned by
+  age (365 days, the `retentionDays` option) or past 100 rotated files (the `backups` option). Next to it, the
+  rollup ledger `agent-telemetry.rollup.jsonl` and its open sidecar keep one row of names and counts per
+  session after the capture is gone (0600, kept out of git the same way). If git does not already ignore it, the plugin adds it to the repository's local
   `.git/info/exclude`; nothing tracked is touched. If that fails, a toast tells you.
 - **Reads of your other local files.** The reports read more than the capture, and while you work the plugin
   itself reads the end of your session transcripts and `alert-calibration.json` (see "What it calls in Claude Code"
@@ -62,7 +64,7 @@ only released versions). To follow releases only, or to pin one, add a ref after
 
 ```bash
 claude plugin marketplace add alexlesang/claude-observer#stable
-claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.8.0
+claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.9.0
 ```
 
 Update with `claude plugin update usage-observer@usage-observer`, then `/reload-plugins`.
@@ -89,17 +91,17 @@ Update with `claude plugin update usage-observer@usage-observer`, then `/reload-
 This is a hooks module (a mod): `hooks/hooks.json` lists only `./observer.ts` and wires no command
 hook. Every hook only observes: it calls `next(e)` unchanged and its own body is wrapped so a failure
 there never reaches the session. An excerpt of `claude plugin validate --strict plugin` (the full
-output also lists a "gating hook without .catch" notice for 14 of the hooks; the hook and call lists
-below are complete):
+output also lists a "gating hook without .catch" notice for 14 of the hooks, and prints the calls on two
+lines, joined into one here; the hook and call lists below are complete):
 
 ```
-./observer.ts hooks: classic.SessionStart, command.run{command=observer}, ui.render{component=Pane, requestId=usage-observer}, config.set{key="usage-observer.subagentAlerts"}, config.set{key="usage-observer.cacheLine"}, session.start, session.end, classic.*, plugin.register, classic.UserPromptSubmit, prompt.submit, classic.SubagentStop, classic.SubagentStart, agent.spawn, agent.offer, turn.start, turn.step, turn.complete, tool.call, skill.prompt, prompt.compose, prompt.context, prompt.attachment, tool.describe, session.compact, session.measure, telemetry.log{to=collector}
-./observer.ts calls: $.agent.list (via agentType), $.clock.every, $.clock.now (via secondsNow), $.clock.sleep (via announce, flush, watchTimer), $.command.register, $.env.get (via isCloudSession), $.fs.exists (via checkInstall), $.fs.read (via loadCalibration), $.fs.stat (via isNotFile, loadCalibration), $.process.run (via checkInstall, flushNow, isGitTracked, resolveHome, runReports, tailOf), $.session.id, $.session.model (via pushAnnounce), $.session.root (via resolveHome), $.session.version (via pushAnnounce), $.settings.read (via pushAnnounce), $.state.get, $.state.set, $.store.delete (via persist), $.store.get (via loadSlot, persist, slotFor), $.store.set (via heartbeat, persist), $.ui.log (via evaluate), $.ui.open, $.ui.resolve, $.ui.status (via applySwitch, paint), $.ui.toast (via warnOnce)
+./observer.ts hooks: command.run{command=observer}, ui.render{component=Pane, requestId=usage-observer} (default matcher key: plugin), config.set{key="usage-observer.subagentAlerts"}, config.set{key="usage-observer.cacheLine"}, classic.SessionStart, session.start, session.end, classic.*, plugin.register, classic.UserPromptSubmit, prompt.submit, classic.SubagentStop, classic.SubagentStart, agent.spawn, agent.offer, turn.start, turn.step, turn.complete, tool.call, skill.prompt, prompt.compose, prompt.context, prompt.attachment, tool.describe, session.compact, session.measure, telemetry.log{to=collector}
+./observer.ts calls: $.agent.list (via agentType), $.clock.every, $.clock.now (via feedOf, secondsNow), $.clock.sleep (via announce, flush, watchTimer), $.command.register, $.env.get (via isCloudSession), $.fs.exists (via checkInstall), $.fs.read (via feedOf), $.fs.stat (via feedOf), $.process.run (via checkInstall, checkLoss, feedOf, flushNow, loadSpend, resolveHome, runReports), $.session.id, $.session.model (via pushAnnounce), $.session.root (via resolveHome), $.session.version (via pushAnnounce), $.settings.read (via pushAnnounce), $.state.get, $.state.set, $.store.delete (via feedOf, persist), $.store.get (via checkLoss, feedOf, persist), $.store.set (via checkLoss, feedOf, heartbeat, persist), $.ui.log (via evaluate, feedOf), $.ui.open, $.ui.resolve, $.ui.status (via applySwitch, feedOf, paint), $.ui.toast (via warnOnce)
 ./observer.ts env writes: nothing
 ./observer.ts env reads: CLAUDE_CODE_REMOTE
 ./observer.ts hooks telemetry for: collector
-./observer.ts state writes: usage-observer.alerts, usage-observer.announced, usage-observer.live, usage-observer.view
-./observer.ts state reads: usage-observer.alerts, usage-observer.announced, usage-observer.live, usage-observer.view
+./observer.ts state writes: usage-observer.alerts, usage-observer.announced, usage-observer.live, usage-observer.loss, usage-observer.view
+./observer.ts state reads: usage-observer.alerts, usage-observer.announced, usage-observer.live, usage-observer.loss, usage-observer.view
 ```
 
 In plain words: it reads the session's id, model, version and root, and the `enabledPlugins` list of
@@ -107,27 +109,28 @@ the merged settings (to record which plugins were enabled; nothing else of the s
 reads one environment variable, `CLAUDE_CODE_REMOTE`, and writes none (the bundled scripts also read
 `CLAUDE_OBSERVER_CAPTURE`, to override the capture path for reports, and `CLAUDE_CONFIG_DIR`). It starts processes only for `git
 rev-parse` (to find the main checkout), `git ls-files` (to see whether `alert-calibration.json` is tracked), the Python probe, the bundled appender, the bundled report
-scripts and `tail -c` on your session transcripts (the main one and each subagent's, after a model step, to
+scripts, `scripts/spend_budget.py` (the budget status, only while the cache line is on), `scripts/loss_warning.py` (the data-loss check: at session start, in the background, with a 10 second timeout; it reads and stats only) and `tail -c` on your session transcripts (the main one and each subagent's, after a model step, to
 read the cache lifetime class; only `5m`, `1h` or `unknown` is kept). It reads `alert-calibration.json`
 next to the capture (`$.fs.stat`, `$.fs.read`; a link or a file git tracks is ignored), shows the cache line and subagent alerts with `$.ui.status`
-and `$.ui.log`, and keeps tallies in `$.store` keyed by session and agent id. It has no `$.http` call.
+and `$.ui.log`, and keeps tallies in `$.store` keyed by session and agent id, plus one day stamp per capture under `loss-notice:<capture path>` so the data-loss toast shows at most once a day (the notice line itself is in `$.state`, `usage-observer.loss`). It has no `$.http` call.
 
 ## Surfaces
 
 - **`/observer`** opens a pane with two tabs. *This session*: tokens by model, cache hit rate, cost, context
   fill, subagents and most used tools for the current session. *Project*: the tool report over this
-  project's capture, and the usage report over this project's session transcripts (see "Reads of your
-  other local files").
+  project's capture, the usage report over this project's session transcripts (see "Reads of your
+  other local files"), and one ledger line: how many sessions the rollup ledger holds and its oldest day.
 - **Reports**, from the bundled `usage-reflection` skill or by hand from the project directory:
   `python3 -B <plugin root>/scripts/reflect_report.py <view> [--limit N]`, where `<view>` is one of
   `sessions`, `subagents`, `models`, `tickets` (needs a kanban board), `context`, `fixed-context`,
-  `skills`, `plugins`, `friction`, `digest`, `prompts`. `prompts` ranks your costliest prompts with the cost of the
+  `skills`, `plugins`, `friction`, `digest`, `prompts`, `value`. `value` puts failed-call, repeated-call, interrupt and
+  permission-mode signals beside each session's cost (friction, not quality; no score; no command text or path); `prompts` ranks your costliest prompts with the cost of the
   subagents each dispatched; `friction` lists failing hook runs and recurring tool error signatures (tool name and
   error kind, never error text, and it reads transcripts to name the plugin behind a failed hook); `sessions` adds
   decision hints and a cache-miss block (counts, tokens and dollars; subagent requests matched by token counts to a
   native step are labelled a lower bound). `sessions`, `subagents`, `models`, `tickets`, `prompts` and `digest` also take
   `--since T` and `--until T` (an ISO-8601 date or time, both ends inclusive, a date alone is 00:00 UTC); the other views
-  refuse them. The same views are flags of `scripts/agent_telemetry.py report`.
+  refuse them. `value` alone also takes `--change-date D` (`YYYY-MM-DD` or a full UTC stamp); the other views refuse it. The same views are flags of `scripts/agent_telemetry.py report`.
   Quota pace is `scripts/quota_report.py --pace`: used % against elapsed %, and for the five-hour window one linear
   line labelled arithmetic, not a prediction, with its backtest beside it (37 windows, no method beat assuming no
   growth, this pace overshot). (`personas` is the old name of `subagents` and still runs.) The first
@@ -152,6 +155,22 @@ and `$.ui.log`, and keeps tallies in `$.store` keyed by session and agent id. It
   `calibrate-alerts` skill (`scripts/agent_alert_calibration.py`) shows what other limits would have flagged in the
   project's own capture and, after you agree to the numbers, writes `alert-calibration.json` next to the capture
   (needs at least 100 past subagents; a file tracked by git or a link is ignored and the script refuses to write it). Nothing is stopped, killed or sent.
+
+### Keeping history
+
+The plugin folds each flush into the rollup ledger as you work. When the data-loss warning says a transcript or
+capture file holds sessions the ledger lacks, run the backfill from your project directory:
+
+    python3 -B <plugin directory>/scripts/rollup_ledger.py backfill [--dry-run]
+
+It adds a row for every session still in the capture and in this project's transcripts, never lowers a fuller row, and
+prints `added N, replaced N, unchanged N, skipped N (closed weeks), unreadable N`. `--dry-run` counts and writes
+nothing. The backfill exits 1 when it wrote nothing (an absent capture included), else 0. A batch the plugin could not
+fold is kept in `agent-telemetry.rollup.jsonl.spool` and folded by the next flush: because another writer held the
+ledger lock, or because the flush had no time left (a rollup budget of 0, as the final flush at `session.end` can get),
+so a session's `session_end` is kept, and the next flush closes the session, unless the spool is full, the batch is over
+1 MiB, or locks are unavailable. Until folded, the spool file holds
+the batch's capture records; once folded it holds names and counts only.
 
 ## Limits
 

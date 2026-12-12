@@ -37,13 +37,32 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import transcript_iterator as ti
+import transcript_iterator as ti  # noqa: I001 - the import block keeps the re-exports below as one list
+from otlp_values import (  # explicit re-exports: reports reach these names here
+    API_TOKEN_KEYS as API_TOKEN_KEYS,  # noqa: PLC0414
+    MAX_COST_USD as MAX_COST_USD,  # noqa: PLC0414
+    MAX_NUMBER as MAX_NUMBER,  # noqa: PLC0414
+    _attr_value as _attr_value,  # noqa: PLC0414
+    _count_rejected as _count_rejected,  # noqa: PLC0414
+    _event_name as _event_name,  # noqa: PLC0414
+    as_cost as as_cost,  # noqa: PLC0414
+    as_number as as_number,  # noqa: PLC0414
+    dicts as dicts,  # noqa: PLC0414
+    forget_rejected_since as forget_rejected_since,  # noqa: PLC0414
+    iter_log_events as iter_log_events,  # noqa: PLC0414
+    otlp_attributes as otlp_attributes,  # noqa: PLC0414
+    rejected_count as rejected_count,  # noqa: PLC0414
+    rejected_note as rejected_note,  # noqa: PLC0414
+    reset_rejected as reset_rejected,  # noqa: PLC0414
+    sub_dict as sub_dict,  # noqa: PLC0414
+)
 from project_groups import worktree_siblings
 from safe_name import agent_label, clean_line, clean_name, printable_line
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping
 
+    import ledger_view as lv
     from agent_telemetry import ProjectFilter
 
 TOOL_RESULT = "tool_result"
@@ -63,15 +82,26 @@ DEFAULT_FAILURE_LIMIT = 5
 # folded into an "other" column.
 KNOWN_SOURCES = ("config", "hook", "user_permanent", "user_temporary", "user_abort", "user_reject")
 
-API_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
+# What the rollup ledger keeps of this view's figures, checked against the session row fields (`new_entry` in
+# rollup_ledger.py): total tokens and cost per session and `failed_calls` by error type (a tool_result failure or an
+# api_error, no tool name). It has no tool name beside a call, no successful-call count, duration, result size,
+# prompt split or permission decision. The view adds none of its figures from the ledger.
+LEDGER_FIGURES = (
+    "the ledger keeps per session total tokens and cost and failed calls by error type (API errors included, no tool "
+    "name), but no per-tool calls, durations, result sizes or permission decisions, and the view adds none of its "
+    "figures"
+)
+LEGEND_WIDTH = 100
 
 
-def capture_lines(capture: Path) -> Iterator[str]:
-    """Every raw line of the capture, rotated files included. The one place
-    this module reads it."""
-    from agent_telemetry import iter_capture_lines
+def capture_raw_entries(capture: Path) -> Iterator[tuple[str, dict[str, Any] | None]]:
+    """Every non-blank line of the capture, rotated files included, with the JSON object `json.loads` makes of the
+    raw line (None when it is not one), each line parsed once. A line that `str.strip` trims by more than JSON
+    whitespace (a form feed) is not an object here, as it never was for a reader that parsed the raw line."""
+    from agent_telemetry import JSON_SPACE, iter_capture_entries
 
-    yield from iter_capture_lines(capture)
+    for line, record in iter_capture_entries(capture):
+        yield line, record if line.strip(JSON_SPACE) == line.strip() else None
 
 
 @dataclasses.dataclass
@@ -90,172 +120,13 @@ def capture_records(capture: Path, skipped: Skipped | None = None) -> Iterator[d
     and left out: a torn last line (a crash mid-write), a stray byte, a number past Python's
     integer-digit limit (`ValueError`), JSON nested past the recursion limit (`RecursionError`), a
     bare array or number."""
-    for line in capture_lines(capture):
-        text = line.strip()
-        if not text:
-            continue
-        try:
-            record = json.loads(text)
-        except (ValueError, RecursionError):
-            record = None
-        if isinstance(record, dict):
+    from agent_telemetry import iter_capture_records
+
+    for record in iter_capture_records(capture):
+        if record is not None:
             yield record
         elif skipped is not None:
             skipped.lines += 1
-
-
-def _attr_value(value: object) -> Any:
-    """Unwrap an OTLP AnyValue ({"stringValue": "x"} -> "x")."""
-    if not isinstance(value, dict):
-        return None
-    return next(iter(value.values()), None)
-
-
-def dicts(value: object) -> list[dict[str, Any]]:
-    """The objects in a list, and nothing for a value that is not a list: an OTLP level a hostile or torn
-    capture line gave another shape reads as empty instead of raising."""
-    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
-
-
-def otlp_attributes(value: object) -> dict[str, Any]:
-    """`{key: unwrapped value}` for an OTLP attribute list, skipping any entry that is not an object with a
-    string key; a missing or odd value reads as None."""
-    return {a["key"]: _attr_value(a.get("value")) for a in dicts(value) if isinstance(a.get("key"), str)}
-
-
-def sub_dict(value: dict[str, Any], key: str) -> dict[str, Any]:
-    """`value[key]` when it is an object, else an empty dict."""
-    inner = value.get(key)
-    return inner if isinstance(inner, dict) else {}
-
-
-# Largest value any numeric attribute may carry. A count, size, duration or percent
-# above it is a corrupt or hostile record, not a measurement; a cost has its own, lower cap.
-MAX_NUMBER = 1e15
-MAX_COST_USD = 1e6
-
-# Numbers that parsed but were refused (negative, non-finite, over the cap) since the last
-# `reset_rejected()`. The report command prints a footer from it, so a dropped value is not silent.
-_rejected = 0
-# Fields refused through an `owner` (the dict a value was read from): (id(owner), field) -> owner. A
-# report reads the same message field more than once (its prompt length, then its weight), and each
-# read refuses it again, so a field is counted once per owner. The owner is kept here so its id is
-# never reused by another dict while the run lasts.
-_rejected_fields: dict[tuple[int, str], object] = {}
-
-
-def reset_rejected() -> None:
-    global _rejected  # noqa: PLW0603 - a per-process counter read by the report
-    _rejected = 0
-    _rejected_fields.clear()
-
-
-def rejected_count() -> int:
-    """How many values `as_number` has refused since the last `reset_rejected()`."""
-    return _rejected
-
-
-def forget_rejected_since(count: int) -> None:
-    """Drops the refusals counted after `rejected_count()` returned `count`: a second pass over a subset of what a
-    first pass read would count its refusals again."""
-    global _rejected  # noqa: PLW0603 - a per-process counter read by the report
-    _rejected = min(_rejected, count)
-
-
-def _count_rejected(owner: object | None, field: str) -> None:
-    global _rejected  # noqa: PLW0603 - a per-process counter read by the report
-    if owner is not None:
-        key = (id(owner), field)
-        if key in _rejected_fields:
-            return
-        _rejected_fields[key] = owner
-    _rejected += 1
-
-
-def rejected_note(source: str = "capture") -> str | None:
-    """A footer line for the report if `as_number` refused any value, else None. `source`
-    is what the report read: `capture` (the default), `captures`, `transcripts` or `transcripts and capture`, so the note blames the
-    right file."""
-    if not _rejected:
-        return None
-    if source == "captures":
-        # A mirrored event is read once per capture, so this counts readings, not distinct values.
-        return (
-            f"{_rejected:,} numeric reading(s) across the captures were negative, not finite or implausibly large "
-            "and were left out of every total above (an event the plugin mirrored is read once per capture); "
-            "a capture is corrupt or was posted to by something else."
-        )
-    if source == "transcripts":
-        return (
-            f"{_rejected:,} numeric value(s) in the transcripts were negative, not finite or implausibly large "
-            "and were left out of every total above; a transcript is corrupt or was edited by something else."
-        )
-    if source == "transcripts and capture":
-        return (
-            f"{_rejected:,} numeric value(s) in the transcripts or the capture were negative, not finite or "
-            "implausibly large and were left out of every total above; a transcript or the capture is corrupt or "
-            "was edited by something else."
-        )
-    return (
-        f"{_rejected:,} numeric value(s) in the capture were negative, not finite or implausibly large "
-        "and were left out of every total above; the capture is corrupt or was posted to by something else."
-    )
-
-
-def as_number(value: object, cap: float = MAX_NUMBER, *, owner: object | None = None, field: str = "") -> float | None:
-    """A numeric attribute, whether exported as a string (tool events), an int
-    (proto3 JSON may string-encode those too) or a double; None if unreadable.
-
-    Every attribute read through here (tokens, bytes, durations, percents, cost) is
-    a non-negative quantity, so a negative, non-finite or over-`cap` value is refused
-    as None and counted for `rejected_note`, instead of poisoning the totals. With `owner` (the
-    dict the value came from) and `field`, a refusal is counted once per (owner, field) however
-    often it is read."""
-    if isinstance(value, bool) or value is None:
-        return None
-    if isinstance(value, str) and (not value.isascii() or "_" in value):
-        return None  # float() would read "٣" or "1_0" as a number: an exporter writes neither
-    try:
-        number = float(value)  # type: ignore[arg-type]  # value is any object here; a TypeError or ValueError is caught below
-    except OverflowError:  # an int too large for a float
-        _count_rejected(owner, field)
-        return None
-    except (TypeError, ValueError):
-        return None
-    if math.isfinite(number) and 0 <= number <= cap:
-        return number + 0.0  # -0.0 becomes 0.0
-    _count_rejected(owner, field)
-    return None
-
-
-def as_cost(value: object) -> float | None:
-    """`as_number` for a `cost_usd`, with the lower `MAX_COST_USD` cap."""
-    return as_number(value, MAX_COST_USD)
-
-
-def _event_name(record: Mapping[str, Any], attrs: Mapping[str, Any]) -> str | None:
-    name = attrs.get("event.name")
-    if isinstance(name, str):
-        return name
-    body = _attr_value(record.get("body"))
-    if isinstance(body, str):
-        return body.removeprefix("claude_code.")
-    return None
-
-
-def iter_log_events(payload: object) -> list[tuple[str | None, dict[str, Any]]]:
-    """(event name, attributes) for every OTLP log record in a payload, with
-    resource attributes merged underneath the record's own (as for metrics)."""
-    out: list[tuple[str | None, dict[str, Any]]] = []
-    if not isinstance(payload, dict):
-        return out
-    for resource in dicts(payload.get("resourceLogs")):
-        resource_attrs = otlp_attributes(sub_dict(resource, "resource").get("attributes"))
-        for scope in dicts(resource.get("scopeLogs")):
-            for record in dicts(scope.get("logRecords")):
-                attrs = {**resource_attrs, **otlp_attributes(record.get("attributes"))}
-                out.append((_event_name(record, attrs), attrs))
-    return out
 
 
 @dataclasses.dataclass(frozen=True)
@@ -281,6 +152,7 @@ class Decision:
     decision: str
     source: str
     tool_source: str
+    session: str | None = None
 
 
 @dataclasses.dataclass
@@ -344,6 +216,7 @@ def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> T
                         decision=name_of(attrs.get("decision")),
                         source=name_of(attrs.get("source")),
                         tool_source=name_of(attrs.get("tool_source")),
+                        session=as_str(attrs.get("session.id")),
                     )
                 )
             else:
@@ -658,10 +531,42 @@ def _sessions_table(summary: ToolSummary, limit: int) -> list[str]:
     return lines
 
 
-def format_tool_report(summary: ToolSummary, by_session: bool = False, limit: int | None = None) -> str:
+def _plural(count: int, word: str) -> str:
+    return f"{count:,} {word}{'' if count == 1 else 's'}"
+
+
+def ledger_notes(found: lv.LedgerSessions | None, any_session: bool) -> list[str]:
+    """The Notes lines about the ledger, built from the rows `ledger_sessions` kept (not in the capture): its own
+    status, and how many of its sessions this view does not count. Nothing for a caller with no ledger."""
+    if found is None:
+        return []
+    import ledger_view as lv  # imported when called: it imports rollup_ledger, which imports this module
+
+    out = []
+    status = lv.status_note(found, any_session=any_session, adds_rows=False)
+    if status:
+        out.append(f"  {status}")
+    if found.rows:
+        count = _plural(len(found.rows), "ledger session")
+        out.append(f"  figures cover the capture only: {count} not counted ({LEDGER_FIGURES})")
+    return out
+
+
+def sources_legend(summary: ToolSummary) -> list[str]:
+    """The `sources:` line: the sessions that made a tool call (`tool_result` events), counted as `otel`. The context
+    cost table reads `api_request` events and has its own sessions; this line does not count them."""
+    import ledger_view as lv  # imported when called: it imports rollup_ledger, which imports this module
+
+    sessions = {call.session for call in summary.calls if call.session is not None}
+    return [lv.sessions_legend({"otel": len(sessions)}, LEGEND_WIDTH)] if sessions else []
+
+
+def format_tool_report(
+    summary: ToolSummary, by_session: bool = False, limit: int | None = None, legend: bool = False
+) -> str:
     if not summary.tools and not summary.decisions:
         return "No claude_code.tool_result or tool_decision events found."
-    blocks = [_calls_table(summary), _errors_block(summary)]
+    blocks = [_calls_table(summary) + (sources_legend(summary) if legend else []), _errors_block(summary)]
     if by_session:
         blocks.append(_sessions_table(summary, limit or DEFAULT_SESSION_LIMIT))
     blocks += [_context_table(summary), _decisions_table(summary), _mcp_note(summary)]

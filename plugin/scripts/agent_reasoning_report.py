@@ -30,9 +30,10 @@ from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
+import ledger_view as lv
 import transcript_iterator as ti
 from agent_context_fill import label_of
-from agent_iteration_report import MAIN, format_table, unreadable_notes, with_unreadable
+from agent_iteration_report import MAIN, format_table, unreadable_notes
 from agent_usage_report import instant_key
 from model_prices import OUTPUT_PRICE_FACTOR, model_prices, prompt_tokens, speed_factor, unpriced_footer
 from project_groups import worktree_siblings
@@ -51,6 +52,15 @@ UNKNOWN = "unknown"
 UNKNOWN_SUBAGENT = "?"
 NO_VALUE = "-"
 TOTAL_UNIT = "of reasoning tokens priced"
+LEGEND_WIDTH = 100
+# What the rollup ledger keeps of this view's figures, checked against the session row fields (`new_entry` in
+# rollup_ledger.py): per session the four token sums (`tokens`: fresh, output, cache_read, cache_creation) and
+# `cost_micro`, plus loop iterations by model and effort and per-subagent-type requests, cost and tokens. No row field
+# holds thinking tokens, so it has no reasoning figure, share or reasoning cost. The view adds none of its figures.
+LEDGER_FIGURES = (
+    "the ledger keeps per session output tokens and cost, but no reasoning (thinking) tokens, so it has no reasoning, "
+    "share or reasoning cost, and the view adds none of its figures"
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -82,6 +92,9 @@ class ReasoningReport:
     unreadable: int = 0  # capture lines that were not JSON objects
     unreadable_transcripts: int = 0  # transcript lines that were not JSON objects
     symlinked_transcripts: int = 0  # transcripts left out because they are symbolic links
+    seen_sessions: set[str] = dataclasses.field(
+        default_factory=set
+    )  # sessions with a transcript message, counted or not
 
 
 # --- loading ---------------------------------------------------------------------
@@ -151,6 +164,7 @@ def read_messages(directories: Iterable[Path], report: ReasoningReport) -> None:
     for context, events in ti.stream_owned_across_files(contexts, usable=_has_thinking_counts, skipped=skipped):
         subagent = MAIN if context.kind == "main" else subagent_label(context.agent_type, UNKNOWN_SUBAGENT)
         for event in events:
+            report.seen_sessions.add(context.session_id)
             counts = _thinking_tokens(event.usage)
             if counts is None:
                 report.without_counts += 1
@@ -342,12 +356,37 @@ def _effort_block(report: ReasoningReport) -> list[str]:
     ]
 
 
-def format_report(report: ReasoningReport, limit: int | None = None) -> str:
+def _plural(count: int, word: str) -> str:
+    return f"{count:,} {word}{'' if count == 1 else 's'}"
+
+
+def ledger_notes(found: lv.LedgerSessions | None, any_session: bool) -> list[str]:
+    """The Notes lines about the ledger, built from the rows `ledger_sessions` kept (in neither the capture nor the
+    transcripts): its own status, and how many of its sessions this view does not count. None for no ledger."""
+    if found is None:
+        return []
+    out = []
+    status = lv.status_note(found, any_session=any_session, adds_rows=False)
+    if status:
+        out.append(f"  {status}")
+    if found.rows:
+        out.append(
+            f"  figures cover the capture and transcripts only: {_plural(len(found.rows), 'ledger session')} not "
+            f"counted ({LEDGER_FIGURES})"
+        )
+    return out
+
+
+def format_report(report: ReasoningReport, limit: int | None = None, ledger: lv.LedgerSessions | None = None) -> str:
     if not report.messages:
         empty = "No assistant messages found."
         if report.without_counts:
             empty = f"No assistant messages with thinking counts found ({report.without_counts:,} messages without)."
-        return with_unreadable(empty, report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts)
+        notes = [
+            *unreadable_notes(report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts),
+            *ledger_notes(ledger, False),
+        ]
+        return "\n\n".join([empty, "\n".join(["Notes", *notes])]) if notes else empty
     total = Totals()
     for message in report.messages:
         total.add(message)
@@ -375,10 +414,14 @@ def format_report(report: ReasoningReport, limit: int | None = None) -> str:
         ),
         _effort_block(report),
     ]
+    if ledger is not None:
+        sessions = len({m.session for m in report.messages})
+        blocks[3].append(lv.sessions_legend({"transcript": sessions}, LEGEND_WIDTH))
     notes = []
     if report.without_counts:
         notes.append(f"  {report.without_counts:,} messages without thinking counts (left out)")
     notes += unreadable_notes(report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts)
+    notes += ledger_notes(ledger, True)
     if notes:
         blocks.append(["Notes", *notes])
     footer = unpriced_footer(total.unpriced_models)

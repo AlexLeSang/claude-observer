@@ -25,8 +25,9 @@ repository's `info/exclude`: local, never committed, no tracked file touched.
   creates nothing outside `.git/info`. A link swapped in before the resolving cannot be told from one the user keeps
   (git follows it too), so it is followed.
   A symlinked `info` directory is refused too.
-- Everything runs under one deadline, ENSURE_BUDGET_SECONDS (1 s) at most, after the batch is written. The
-  final flush passes a smaller `budget` so the helper cannot outlast the plugin's append timeout.
+- Everything runs under one deadline, ENSURE_BUDGET_SECONDS (1 s) at most, after the batch is written. Every
+  flush passes a deadline (`--exclude-budget`) that can cut it shorter, so the helper cannot outlast the plugin's
+  append timeout.
 - Never raises. The result is a warning string for a case the user should know about (read-only `.git`, a
   tracked capture (checked at every call), a pattern a `.gitignore` negation overrides), else None. The
   appender prints it on stderr and the plugin shows it once.
@@ -64,9 +65,19 @@ GIT_TIMEOUT_SECONDS = 3
 # batch is written, under the plugin's 10 s append timeout (shorter on the final flush): a timeout there makes the
 # plugin requeue and rewrite a batch that is already on disk, so this stays far below it.
 ENSURE_BUDGET_SECONDS = 1.0
+# The ceiling of the appender's `--rollup-budget` and `--exclude-budget` flags: seconds from the appender's start, far
+# above any append timeout the plugin passes. The exclude step itself still takes at most ENSURE_BUDGET_SECONDS.
+MAX_DEADLINE_SECONDS = 60.0
 # What the appender and the rotation write next to the capture (agent_telemetry.py): `.N` rotations, the flock
 # sidecar, the rotation claim and its breaker guard.
 SIDECAR_SUFFIXES = (b".lock", b".rotating", b".rotating.breaking")
+# The rollup ledger and its open sidecar (rollup_ledger.py): fixed names in the capture's directory.
+LEDGER_FILES = (b"agent-telemetry.rollup.jsonl", b"agent-telemetry.rollup.open.jsonl")
+# What the ledger writer puts next to each of them: its flock file, the temp file of an atomic rewrite and the spool
+# (batches a busy lock kept from being folded).
+LEDGER_SIDECARS = (b".lock", b".writing", b".spool")
+# The temp file of one atomic rewrite, `<name>.writing-<8 hex digits>` (one per writer), left behind by a crashed one.
+LEDGER_TEMP_TOKEN = b"[0-9a-f]" * 8
 # What an interrupted or failed run of scrub_capture.py (`<name>.scrub-<token>` temp, `<name>.scrub-late-<token>` saved
 # tail) and split_capture.py (`<name>.splitting`) leaves: the capture's own records, so `git add -A` must not take them.
 # The token is 8 characters of `[a-z0-9_]` (`tempfile.mkstemp`, or 4 random bytes in hex), no dot: so a note such as
@@ -296,9 +307,22 @@ def escape_pattern(raw: bytes) -> bytes:
     return b"".join(b"\\" + bytes([b]) if b in _GLOB_CHARS else bytes([b]) for b in raw)
 
 
+def ledger_rels(rel: bytes) -> list[bytes]:
+    """The rollup ledger's files for the capture at `rel`: fixed names in the capture's directory, each with its
+    sidecars."""
+    head = rel[: rel.rfind(b"/") + 1]
+    return [head + name + suffix for name in LEDGER_FILES for suffix in (b"", *LEDGER_SIDECARS)]
+
+
+def ledger_temp_stems(rel: bytes) -> list[bytes]:
+    """What the temp file of an atomic rewrite of each ledger file for the capture at `rel` starts with."""
+    head = rel[: rel.rfind(b"/") + 1]
+    return [head + name + b".writing-" for name in LEDGER_FILES]
+
+
 def patterns(rel: bytes, *, sidecars: bool = True) -> list[bytes]:
     """The exclude lines for the capture at `rel` (relative to the work tree, `/`-separated bytes); with
-    `sidecars` False just the file itself (a report output has no rotations or lock files)."""
+    `sidecars` False just the file itself (a report output has no rotations, lock files or ledger)."""
     base = b"/" + escape_pattern(rel)
     if not sidecars:
         return [base]
@@ -307,24 +331,38 @@ def patterns(rel: bytes, *, sidecars: bool = True) -> list[bytes]:
         *(base + rotation for rotation in ROTATION_PATTERNS),
         *(base + suffix for suffix in SIDECAR_SUFFIXES),
         *(base + leftover for leftover in LEFTOVER_PATTERNS),
+        *(b"/" + escape_pattern(ledger) for ledger in ledger_rels(rel)),
+        *(b"/" + escape_pattern(stem) + LEDGER_TEMP_TOKEN for stem in ledger_temp_stems(rel)),  # the token is a glob
     ]
 
 
-def parse_budget(raw: str) -> float:
-    """The `--exclude-budget` text as seconds in [0, ENSURE_BUDGET_SECONDS]. Anything that is not a plain number
-    (empty, `nan`, a non-ASCII digit) is 0: no git at all is the safe answer for a junk value; `inf` and large
-    values are the maximum, negative ones 0."""
-    try:
-        value = float(raw) if raw.isascii() else float("nan")
-    except ValueError:
+def probes(rel: bytes, *, sidecars: bool = True) -> list[bytes]:
+    """What `git check-ignore` is asked about for the capture at `rel`: one name for each line of `patterns`."""
+    if not sidecars:
+        return [rel]
+    return [
+        *(rel + suffix for suffix in PROBE_SUFFIXES),
+        *ledger_rels(rel),
+        *(stem + b"0a1b2c3d" for stem in ledger_temp_stems(rel)),
+    ]
+
+
+_PLAIN_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?inf(?:inity)?", re.IGNORECASE)
+
+
+def parse_budget(raw: str, ceiling: float = ENSURE_BUDGET_SECONDS) -> float:
+    """A budget flag's text as seconds in [0, `ceiling`]. Anything that is not a plain number (empty, `nan`, a
+    non-ASCII digit, an underscore, a space, hex) is 0: no work at all is the safe answer for a junk value; `inf` and
+    large values are the ceiling, negative ones 0."""
+    if not _PLAIN_NUMBER.fullmatch(raw):
         return 0.0
-    return _clamp(value)
+    return _clamp(float(raw), ceiling)
 
 
-def _clamp(value: float) -> float:
+def _clamp(value: float, ceiling: float = ENSURE_BUDGET_SECONDS) -> float:
     if value != value:  # NaN  # noqa: PLR0124  # NaN is the one value not equal to itself
         return 0.0
-    return min(max(value, 0.0), ENSURE_BUDGET_SECONDS)
+    return min(max(value, 0.0), ceiling)
 
 
 def _unsafe(rel: bytes) -> bool:
@@ -621,8 +659,8 @@ def _ensure(capture: Path, deadline: float, *, sidecars: bool = True, what: str 
     if _blocks_git(top / ".git" / "info" / "exclude"):
         # Every git call below reads the file: git would wait on it for the whole budget and say nothing.
         return f"{WARNING_PREFIX} .git/info/exclude is not a regular file, so the {what} is not added to it: remove it, or git may hang"
-    probes = [rel + suffix for suffix in (PROBE_SUFFIXES if sidecars else (b"",))]
-    asked = [*probes, rel + NOTE_PROBE] if sidecars else probes
+    names = probes(rel, sidecars=sidecars)
+    asked = [*names, rel + NOTE_PROBE] if sidecars else names
     left = unignored(top, asked, deadline)
     if left is not None and sidecars:
         note_hidden = rel + NOTE_PROBE not in left
@@ -635,5 +673,5 @@ def _ensure(capture: Path, deadline: float, *, sidecars: bool = True, what: str 
         return tracked_warning(top, rel, deadline, what)
     if exclude is None:
         return None
-    warning = _write_and_verify(exclude, top, rel, probes, deadline, sidecars=sidecars, what=what)
+    warning = _write_and_verify(exclude, top, rel, names, deadline, sidecars=sidecars, what=what)
     return warning or tracked_warning(top, rel, deadline, what)

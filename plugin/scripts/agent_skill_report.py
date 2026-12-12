@@ -59,7 +59,7 @@ from model_prices import (
 from safe_name import clean_name, clean_name_or, model_label, printable_line
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
     from agent_telemetry import ProjectFilter
 
@@ -218,55 +218,78 @@ def _native(record: Mapping[str, Any], events: SkillEvents, project_filter: Proj
         events.compactions[(session, agent)].append(ts)
 
 
+def _take_event(
+    events: SkillEvents, name: str | None, attrs: dict[str, Any], project_filter: ProjectFilter | None
+) -> None:
+    """File one log event of a capture record."""
+    if name == tr.TOOL_RESULT:
+        use_id = attrs.get("tool_use_id")
+        if attrs.get("tool_name") == SKILL_TOOL and use_id is not None:
+            events.calls.append(
+                SkillCall(
+                    tool_use_id=str(use_id),
+                    session=_str(attrs.get("session.id")),
+                    prompt=_str(attrs.get("prompt.id")),
+                    sequence=tr.as_number(attrs.get("event.sequence")),
+                    timestamp=_str(attrs.get("event.timestamp")),
+                )
+            )
+        return
+    if name not in (SKILL_ACTIVATED, tr.API_REQUEST):
+        return
+    if project_filter is not None and not project_filter.keep(attrs):
+        return
+    if name == SKILL_ACTIVATED:
+        events.activations.append(
+            Activation(
+                name=clean_name_or(attrs.get("skill.name")),
+                source=clean_name_or(attrs.get("skill.source")),
+                trigger=clean_name_or(attrs.get("invocation_trigger")),
+                session=_str(attrs.get("session.id")),
+                prompt=_str(attrs.get("prompt.id")),
+                sequence=tr.as_number(attrs.get("event.sequence")),
+                timestamp=_str(attrs.get("event.timestamp")),
+            )
+        )
+    else:
+        prompt = attrs.get("prompt.id")
+        usage = events.prompt_usage[str(prompt) if prompt is not None else "?"]
+        usage[0] += sum(tr.as_number(attrs.get(key)) or 0.0 for key in tr.API_TOKEN_KEYS)
+        usage[1] += tr.as_cost(attrs.get("cost_usd")) or 0.0
+
+
+def event_fold(
+    project_filter: ProjectFilter | None = None,
+) -> tuple[Callable[[Mapping[str, Any]], None], Callable[[int], SkillEvents]]:
+    """`(take, finish)`: `take(record)` files one capture record; `finish(unreadable)` returns the events, with the
+    count of capture lines that were not JSON objects. Lets one read of the capture feed several reports."""
+    events = SkillEvents()
+
+    def take(record: Mapping[str, Any]) -> None:
+        if "payload" not in record:
+            if record.get("source") == "mod":
+                _native(record, events, project_filter)
+            return
+        for name, attrs in tr.iter_log_events(record.get("payload")):
+            _take_event(events, name, attrs, project_filter)
+
+    def finish(unreadable: int) -> SkillEvents:
+        events.unreadable = unreadable
+        return events
+
+    return take, finish
+
+
 def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> SkillEvents:
     """Every skill_activated and api_request event that passes
     `project_filter`, every Skill tool_result event (used only for pairing,
     always within an activation's own session and prompt) and every native
     plugin `skill` record (its keep/drop verdict is taken here, once) and `tool` record."""
-    events = SkillEvents()
+    take, finish = event_fold(project_filter)
     skipped = tr.Skipped()
     for record in tr.capture_records(capture, skipped):
-        if "payload" not in record:
-            if record.get("source") == "mod":
-                _native(record, events, project_filter)
-            continue
-        for name, attrs in tr.iter_log_events(record.get("payload")):
-            if name == tr.TOOL_RESULT:
-                use_id = attrs.get("tool_use_id")
-                if attrs.get("tool_name") == SKILL_TOOL and use_id is not None:
-                    events.calls.append(
-                        SkillCall(
-                            tool_use_id=str(use_id),
-                            session=_str(attrs.get("session.id")),
-                            prompt=_str(attrs.get("prompt.id")),
-                            sequence=tr.as_number(attrs.get("event.sequence")),
-                            timestamp=_str(attrs.get("event.timestamp")),
-                        )
-                    )
-                continue
-            if name not in (SKILL_ACTIVATED, tr.API_REQUEST):
-                continue
-            if project_filter is not None and not project_filter.keep(attrs):
-                continue
-            if name == SKILL_ACTIVATED:
-                events.activations.append(
-                    Activation(
-                        name=clean_name_or(attrs.get("skill.name")),
-                        source=clean_name_or(attrs.get("skill.source")),
-                        trigger=clean_name_or(attrs.get("invocation_trigger")),
-                        session=_str(attrs.get("session.id")),
-                        prompt=_str(attrs.get("prompt.id")),
-                        sequence=tr.as_number(attrs.get("event.sequence")),
-                        timestamp=_str(attrs.get("event.timestamp")),
-                    )
-                )
-            else:
-                prompt = attrs.get("prompt.id")
-                usage = events.prompt_usage[str(prompt) if prompt is not None else "?"]
-                usage[0] += sum(tr.as_number(attrs.get(key)) or 0.0 for key in tr.API_TOKEN_KEYS)
-                usage[1] += tr.as_cost(attrs.get("cost_usd")) or 0.0
-    events.unreadable = skipped.lines
-    return events
+        take(record)
+    return finish(skipped.lines)
 
 
 # --- name recovery ---------------------------------------------------------------

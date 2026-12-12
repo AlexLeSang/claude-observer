@@ -149,16 +149,24 @@ class Capture:
     unreadable: int = 0  # capture lines that were not JSON objects
 
 
+def plugin_id_name(plugin_id: str) -> str:
+    """The `name` of a plugin id `name@source`, split at the last `@` as the ledger does. A name part that is empty or
+    itself holds `@` (an address) is the fixed `?`, so a report never shows an account part; a first-`@` split would
+    show the address's local part."""
+    name = plugin_id.rsplit("@", 1)[0]
+    return "?" if not name or "@" in name else name
+
+
 def names_you_should_know(record: dict[str, Any]) -> bool:
     """Whether a `plugin_set` or `plugin_register` record names the You-should-know plugin: an exact, case-sensitive
     match of an id's name part (before `@`), so a look-alike name with an invisible character does not count."""
     if record.get("kind") == PLUGIN_SET:
         ids = record.get("enabled")
         return isinstance(ids, list) and any(
-            isinstance(i, str) and i.split("@", 1)[0] in YOU_SHOULD_KNOW_NAMES for i in ids
+            isinstance(i, str) and plugin_id_name(i) in YOU_SHOULD_KNOW_NAMES for i in ids
         )
     name = record.get("plugin")
-    return isinstance(name, str) and name.split("@", 1)[0] in YOU_SHOULD_KNOW_NAMES
+    return isinstance(name, str) and plugin_id_name(name) in YOU_SHOULD_KNOW_NAMES
 
 
 def hook_prompt_label(session: str, you_should_know: set[str]) -> str:

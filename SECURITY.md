@@ -34,8 +34,8 @@ functions are named here instead.
   checkout), the Python probe (`python3`, `python`, `py -3`, each with `--version`), the bundled appender
   `scripts/mod_capture_append.py`, `tail -c <bytes> -- <transcript>` (below), `git -c core.fsmonitor=false
   ls-files -z -- :(literal,icase)alert-calibration.json` and `git config --type=bool core.ignorecase` (below), the bundled
-  `scripts/spend_budget.py --capture <capture> status` (below) and, from the `/observer` pane, the bundled report
-  scripts.
+  `scripts/spend_budget.py --capture <capture> status` (below), `scripts/loss_warning.py --capture <capture>
+  --retention-days N --backups N` (below) and, from the `/observer` pane, the bundled report scripts.
 - It reads your session transcripts during a session, which hold prompt text and tool output. After a model
   step it runs `tail -c <bytes> -- <path>` on the main transcript and, for a subagent, on
   `<session folder>/subagents/agent-<id>.jsonl` (an absolute path ending in `.jsonl`, an agent id of letters,
@@ -58,18 +58,35 @@ functions are named here instead.
   is set, it reads the capture and its rotated copies for the `cost_usd` of `api_request` records and prints one JSON
   line: the window's start and end and the spend in micro-dollars. With no budget it prints nothing. The mod keeps
   only those numbers and adds the session's cost readings to them.
+- At session start it also runs `scripts/loss_warning.py --capture <capture> --retention-days N --backups N` once in
+  the background (10 second timeout, started in the project's main checkout; the session start does not wait for
+  it). The script only reads and stats; it deletes and moves nothing, and prints nothing but fixed words and whole
+  numbers (no path, project name or session text). To say how many days are left before Claude Code or the capture
+  rotation deletes files that the rollup ledger does not yet hold, it reads: the managed-settings file of the
+  platform, the project's `.claude/settings.local.json` and `.claude/settings.json`, and the config directory's
+  `settings.json` (each read up to 4 MiB, a link to a regular file is followed; only `cleanupPeriodDays` is used);
+  a listing and `lstat` of the project's transcripts folder under `~/.claude/projects/` (main transcripts and
+  `<session>/subagents/agent-*.jsonl`; the transcripts themselves are not opened); each subagent's `.meta.json`
+  (up to 64 KiB; only the agent type and model are taken, and this check uses neither); the rollup ledger next to
+  the capture (up to 64 MiB; session ids only) and a `git` check that it is not tracked; and the capture and its
+  rotated copies, listed and `stat`ed, with at most the 4 oldest read for session ids. Nothing read is printed.
 - It keeps counts and labels in the engine's `$.state` and in the machine-wide `$.store`: per session a
   tally of each subagent (token and time sums, a cost sum, an allowlisted type class and model class, the
   `sub<N>` labels, fired marks), keyed by the session id and the agent id; an index of the last 20 session
-  ids (older entries are deleted with `store.delete`); a capture health note keyed by the capture path; and
-  the ids of the sessions announced per capture path. No prompt, description or tool text is in them.
+  ids (older entries are deleted with `store.delete`); a capture health note keyed by the capture path; the ids
+  of the sessions announced per capture path; and, for the data-loss notice, a day stamp (a number) under the key
+  `loss-notice:<capture path>`, read and written so the notice is toasted at most once a day. The notice's line
+  (fixed words and whole numbers) is also kept in the engine's `$.state` (`usage-observer.loss`) for the pane. No
+  prompt, description or tool text is in them.
 - It shows the cache line with `ui.status` (the labels `main` and `sub<N>`, cache states and numbers, and with a
   budget set the budget segment, a percent and dollar figures; no id, path or model name) and, when a subagent passes its alert limit, one `ui.log` line such as
   `sub1 (Explore, opus) has used ... tokens`: the label, the allowlisted type and model class, counts,
   durations and a dollar figure. Both are shown by Claude Code to you; the plugin does not send them elsewhere.
 - It writes, through the appender: the capture `logs/agent-telemetry.mod.jsonl` in the project's main
   checkout (or the path in the `capture` option) as a 0600 file in a 0700 directory it creates; its
-  `.lock` sidecar and the rotated copies `<capture>.N` (rotated at 100 MiB, deleted after 90 days);
+  `.lock` sidecar and the rotated copies `<capture>.N` (rotated at 100 MiB, deleted after 365 days or past 100 files);
+  the rollup ledger `agent-telemetry.rollup.jsonl` and its open sidecar `agent-telemetry.rollup.open.jsonl` next
+  to the capture (names and counts per session only, 0600, kept out of git like the capture);
   the project's `.git/info/exclude` (appends the capture's name when git does not already ignore it; no
   tracked file is touched); and, one file per machine, `~/.claude/observer/quota-latest.json` (mode 0600, rate-limit
   percentages and reset times only) with its `.lock` sidecar.

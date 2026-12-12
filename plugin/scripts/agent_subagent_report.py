@@ -10,6 +10,13 @@ Claude Code exposes no output style or system-prompt identity, so those are
 not subagents here, and only the type name is read: never a system prompt,
 message text or identity attribute.
 
+The rollup ledger (`rollup_ledger.py`) keeps one row per session after the capture is gone, with per subagent type
+spawns, requests, cost and tokens, but no median iterations, tool calls, failed calls or per-model split. Its requests,
+cost and tokens equal this view's iterations, cost and tokens for otel requests, but a spawn is not a run, and the
+view adds none of its figures from the ledger. The view counts the ledger sessions
+the capture no longer holds (through `ledger_view`, none under a project filter) and says in Notes that its figures
+cover the capture only.
+
 The runs, iterations and tool calls are the ones of `--iterations`
 (agent_iteration_report.py); this view regroups them by subagent, with the
 model split taken per request rather than per run.
@@ -34,11 +41,18 @@ from typing import TYPE_CHECKING, Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_iteration_report as ir
 import agent_tool_report as tr
+import ledger_view as lv
 from agent_context_fill import text_of
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+LEDGER_FIGURES = (
+    "the ledger keeps per subagent type spawns, requests, cost and tokens, but no median iterations, tool calls, "
+    "failed calls or per-model split, and the view adds none of its figures"
+)
+LEGEND_WIDTH = 100
+SOURCE_LABELS = ("otel", "plugin")
 DEFAULT_SESSION_LIMIT = 20
 DEFAULT_TOOL_LIMIT = 5
 NO_SOURCE = "-"
@@ -53,6 +67,53 @@ CAUSES = (EXIT, DENIED, TIMEOUT, ERROR, UNKNOWN)
 SHELL_TOOLS = frozenset({"Bash", "PowerShell"})
 NO_CAUSE = "?"  # what the loader leaves for an `error_type` it could not read
 _NOT_ALNUM = re.compile(r"[^a-z]+")
+
+
+@dataclasses.dataclass(frozen=True)
+class LedgerContext:
+    """What the view knows about the rollup ledger: the ledger sessions the capture lacks (counted, never added) and
+    the raw sessions per source label (`otel`, `plugin`) for the legend line."""
+
+    found: lv.LedgerSessions
+    sources: dict[str, int] = dataclasses.field(default_factory=dict)
+
+
+def session_sources(capture: ir.Capture, runs: list[ir.Run]) -> dict[str, int]:
+    """Sessions of `runs` per source label: `otel` when the capture holds an `api_request` event of the session, else
+    `plugin` (native records only)."""
+    eventful = {r.session for r in capture.requests}
+    counts = Counter("otel" if s in eventful else "plugin" for s in {run.session for run in runs})
+    return {label: counts[label] for label in SOURCE_LABELS if counts[label]}
+
+
+def _ledger_notes(report: ir.IterationReport, ledger: LedgerContext | None) -> list[str]:
+    """The Notes lines about the ledger, built from the rows `ledger_sessions` kept (in the window, not in the
+    capture), so a window never counts a session it cut."""
+    if ledger is None:
+        return []
+    found = ledger.found
+    out = []
+    status = lv.status_note(found, any_session=bool(report.runs), adds_rows=False)
+    if status:
+        out.append(f"  {status}")
+    if found.rows:
+        out.append(
+            f"  figures cover the capture only: {_plural(len(found.rows), 'ledger session')} not counted "
+            f"({LEDGER_FIGURES})"
+        )
+    return out
+
+
+def _plural(count: int, word: str) -> str:
+    return ir.plural(count, word)
+
+
+def _empty(report: ir.IterationReport, text: str, ledger: LedgerContext | None) -> str:
+    notes = [
+        *ir.unreadable_notes(report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts),
+        *_ledger_notes(report, ledger),
+    ]
+    return "\n\n".join([text, "\n".join(["Notes", *notes])]) if notes else text
 
 
 def cause_of(call: ir.Call) -> str:
@@ -292,16 +353,12 @@ def _session_block(runs: list[ir.Run], limit: int) -> list[str]:
     ]
 
 
-def format_report(report: ir.IterationReport, limit: int | None = None) -> str:
+def format_report(report: ir.IterationReport, limit: int | None = None, ledger: LedgerContext | None = None) -> str:
     if not report.has_requests:
-        return ir.with_unreadable(
-            "No model requests found.", report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts
-        )
+        return _empty(report, "No model requests found.", ledger)
     runs = report.runs
     if not runs:
-        return ir.with_unreadable(
-            "No loop iterations found.", report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts
-        )
+        return _empty(report, "No loop iterations found.", ledger)
     total = Totals()
     for run in runs:
         total.add(run)
@@ -323,6 +380,8 @@ def format_report(report: ir.IterationReport, limit: int | None = None) -> str:
         _cause_block(runs),
         _session_block(runs, limit or DEFAULT_SESSION_LIMIT),
     ]
+    if ledger is not None and ledger.sources:
+        blocks[-1].append(lv.sessions_legend(ledger.sources, LEGEND_WIDTH))
     notes = []
     if report.uncosted:
         notes.append(f"  {report.uncosted:,} iterations without cost (left out of cost and cost/iter)")
@@ -334,6 +393,7 @@ def format_report(report: ir.IterationReport, limit: int | None = None) -> str:
     if report.unattributed_calls:
         notes.append(f"  {report.unattributed_calls:,} tool calls not attributed to a subagent")
     notes += ir.unreadable_notes(report.unreadable, report.unreadable_transcripts, report.symlinked_transcripts)
+    notes += _ledger_notes(report, ledger)
     if notes:
         blocks.append(["Notes", *notes])
     return "\n\n".join("\n".join(block) for block in blocks)
@@ -352,7 +412,9 @@ def _label(value: str) -> str:
     return text_of(value, cut=False)
 
 
-def report_json(report: ir.IterationReport, limit: int | None = None) -> dict[str, Any]:
+def report_json(
+    report: ir.IterationReport, limit: int | None = None, ledger: LedgerContext | None = None
+) -> dict[str, Any]:
     """The subagent view as one JSON-ready document: what the wide text carries, with named fields. A row per
     subagent type (runs, iterations, median iterations, tool calls, failed calls split by cause, tokens, cost, cost per
     iteration, flagged runs, its models and every tool it called), the newest `limit` sessions (default
@@ -360,7 +422,9 @@ def report_json(report: ir.IterationReport, limit: int | None = None) -> dict[st
     labels the text view prints; model and tool names are cleaned and cut at 64 characters with an ellipsis, as in the
     text view (the loader does it, so two long names that share their first 63 characters merge); session ids are
     cleaned and not cut; no cap applies to the number of tools. Null
-    where the text prints `-`."""
+    where the text prints `-`. `ledger` (null when the caller passes none) is the rollup ledger's status, how many of
+    its sessions the capture lacks (`sessions`, counted and never added to a figure) and the raw sessions per source
+    label (`sources`)."""
     runs = report.runs
     totals = _totals_by(runs, lambda r: r.agent_type)
     causes = failure_causes(runs)
@@ -446,4 +510,5 @@ def report_json(report: ir.IterationReport, limit: int | None = None) -> dict[st
         "unreadable_lines": report.unreadable,
         "unreadable_transcript_lines": report.unreadable_transcripts,
         "symlinked_transcripts": report.symlinked_transcripts,
+        "ledger": None if ledger is None else {**lv.status_json(ledger.found), "sources": ledger.sources},
     }

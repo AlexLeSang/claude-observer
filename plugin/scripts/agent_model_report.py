@@ -22,6 +22,13 @@ counted from every native step, including those of prompts that also have
 events, so the stop column can cover requests the other columns count from
 events. Without the plugin capture it shows `-`.
 
+The rollup ledger (`rollup_ledger.py`) keeps one row per session after the capture is gone, with a
+`by_model_effort` map (requests, cost and tokens per `model|effort`, side requests included). The view never adds
+those figures to its tables: it prints them as a separate "Ledger floor" block, from the ledger sessions the capture
+no longer holds only (through `ledger_view`, none under a project filter), so a session is in one place and never
+counted twice. The floor has no output tokens per model and effort and no stop reasons. A ledger without such
+sessions, or an absent one, leaves the view unchanged apart from the Notes line that counts them.
+
 Nothing is read from transcripts, and no prompt text, tool text, identity
 attribute (`user.*`, `organization.id`, `vcs.*`) or project label is printed.
 """
@@ -32,13 +39,15 @@ import dataclasses
 import sys
 from collections import Counter
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_session_report as sr
 import agent_tool_report as tr
+import ledger_view as lv
 from agent_iteration_report import as_int, format_table, plural, unreadable_note, with_unreadable
 from agent_usage_report import first_key, instant_key
+from safe_name import model_label
 
 if TYPE_CHECKING:
     from agent_telemetry import ProjectFilter
@@ -99,6 +108,8 @@ class SessionGroups:
 class ModelReport:
     sessions: list[SessionGroups]
     unreadable: int = 0
+    sources: dict[str, int] = dataclasses.field(default_factory=dict)  # raw sessions per label (otel, plugin)
+    ledger: lv.LedgerSessions | None = None  # the ledger sessions the capture lacks: counted, never added
 
     @property
     def totals(self) -> dict[Key, Group]:
@@ -117,7 +128,7 @@ class ModelReport:
         return sum(sum(g.stops.values()) for s in self.sessions for g in s.groups.values())
 
 
-def build_report(capture: sr.Capture) -> ModelReport:
+def build_report(capture: sr.Capture, ledger: lv.LedgerSessions | None = None) -> ModelReport:
     prompts = sr.event_prompts(capture)
     sessions: dict[str, SessionGroups] = {}
 
@@ -137,7 +148,13 @@ def build_report(capture: sr.Capture) -> ModelReport:
         if step.stop:
             group.group(step).stops[step.stop] += 1
     ordered = sorted(sessions.values(), key=lambda s: (instant_key(s.last), s.session), reverse=True)
-    return ModelReport(ordered, capture.unreadable)
+    eventful = {r.session for r in capture.requests if r.event}
+    sources = Counter("otel" if s.session in eventful else "plugin" for s in ordered if _has_data(s))
+    return ModelReport(ordered, capture.unreadable, {k: sources[k] for k in ("otel", "plugin") if sources[k]}, ledger)
+
+
+def _has_data(session: SessionGroups) -> bool:
+    return any(g.iterations or g.stops for g in session.groups.values())
 
 
 def _stamp(session: SessionGroups, request: sr.Request) -> None:
@@ -232,14 +249,89 @@ def _session_block(report: ModelReport, limit: int | None) -> list[str]:
     return [f"Per session (most recent first{older})", *table]
 
 
+LEGEND_WIDTH = 100
+LEDGER_FIGURES = (
+    "ledger rows without model_effort (written before 0.9.0, or from a transcript only) keep no output tokens per model and effort and no stop reasons, and their "
+    "per-model figures include side requests (rows with model_effort exclude side requests)"
+)
+FLOOR_HEADER = ["model", "effort", "sessions", "requests", "tokens", "cost"]
+FLOOR_TITLE = "Ledger floor (sessions outside the capture, by model and effort; side requests included)"
+
+
+def _floor_pairs(rows: tuple[dict[str, Any], ...]) -> dict[tuple[str, str], list[int]]:
+    """Sessions, requests, cost_micro and tokens per (model, effort) from the `by_model_effort` of ledger rows. The
+    rows are the ones the capture lacks, so nothing is counted twice. A row without the map (written before it)
+    adds nothing; a malformed entry is skipped (the reader already drops hostile rows)."""
+    out: dict[tuple[str, str], list[int]] = {}
+    for row in rows:
+        table = row.get("by_model_effort")
+        if not isinstance(table, dict):
+            continue
+        for name, part in table.items():
+            if not (isinstance(name, str) and "|" in name and isinstance(part, dict)):
+                continue
+            model, effort = (model_label(x) for x in name.split("|", 1))  # a ledger key is hostile text
+            raw = [part.get(k) for k in ("requests", "cost_micro", "tokens")]
+            values = [v for v in raw if isinstance(v, int) and not isinstance(v, bool)]
+            if len(values) != len(raw):
+                continue
+            slot = out.setdefault((model, effort), [0, 0, 0, 0])
+            slot[0] += 1
+            for i, v in enumerate(values, 1):
+                slot[i] += v
+    return out
+
+
+def _floor_block(report: ModelReport) -> list[str]:
+    found = report.ledger
+    pairs = _floor_pairs(found.rows) if found is not None else {}
+    if not pairs:
+        return []
+    rows = [
+        [_name(model), effort, f"{n:,}", f"{requests:,}", as_int(tokens), f"${micro / 1_000_000:.2f}"]
+        for (model, effort), (n, requests, micro, tokens) in sorted(
+            pairs.items(), key=lambda kv: (_name(kv[0][0]), kv[0][1])
+        )
+    ]
+    return [FLOOR_TITLE, *format_table(FLOOR_HEADER, rows, left=2)]
+
+
+def _ledger_notes(report: ModelReport) -> list[str]:
+    """The Notes lines about the ledger: how many of its sessions are not counted here, and its own status. Built
+    from the rows `ledger_sessions` kept (those in the window and not in the capture), so a window never counts a
+    session it cut."""
+    found = report.ledger
+    if found is None:
+        return []
+    out = []
+    status = lv.status_note(found, any_session=bool(report.sessions), adds_rows=False)
+    if status:
+        out.append(f"  {status}")
+    if found.rows:
+        count = plural(len(found.rows), "ledger session")
+        out.append(f"  figures cover the capture only: {count} not counted ({LEDGER_FIGURES})")
+    return out
+
+
 def format_report(report: ModelReport, limit: int | None = None) -> str:
     unreadable = report.unreadable
-    report = ModelReport(
-        [s for s in report.sessions if any(g.iterations or g.stops for g in s.groups.values())], unreadable
-    )
+    report = dataclasses.replace(report, sessions=[s for s in report.sessions if _has_data(s)])
     if not report.sessions:
-        return with_unreadable("No loop requests found.", unreadable)
+        text = with_unreadable("No loop requests found.", unreadable)
+        notes = _ledger_notes(report)
+        floor = _floor_block(report)
+        if not notes and not floor:
+            return text
+        if unreadable:  # `text` already ends in a Notes block: the ledger notes join it, the floor follows
+            return "\n\n".join(["\n".join([text, *notes]), *(["\n".join(floor)] if floor else [])])
+        head = [text, *(["\n".join(floor)] if floor else [])]
+        return "\n\n".join([*head, *(["\n".join(["Notes", *notes])] if notes else [])])
     blocks = [_total_block(report), _session_block(report, limit)]
+    if report.sources:
+        blocks[1].append(lv.sessions_legend(report.sources, LEGEND_WIDTH))
+    floor = _floor_block(report)
+    if floor:
+        blocks.append(floor)
     notes = []
     if report.uncosted:
         notes.append(f"  {plural(report.uncosted, 'iteration')} without cost (left out of cost and $/iter)")
@@ -247,6 +339,7 @@ def format_report(report: ModelReport, limit: int | None = None) -> str:
         notes.append("  stop reasons need the plugin capture (step records); none found")
     if report.unreadable:
         notes.append(f"  {unreadable_note(report.unreadable)}")
+    notes.extend(_ledger_notes(report))
     if notes:
         blocks.append(["Notes", *notes])
     return "\n\n".join("\n".join(block) for block in blocks)

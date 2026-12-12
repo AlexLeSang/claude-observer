@@ -38,6 +38,7 @@ a joiner at the end or a flag without its end tag. The shared case table is `plu
 from __future__ import annotations
 
 import unicodedata
+from bisect import bisect_right
 
 MAX_NAME_CHARS = 64  # same cap as the plugin's `MAX_TYPE_CHARS`
 _SCAN_CHARS = 4 * MAX_NAME_CHARS  # only this much of an input is looked at, so a megabyte name costs the same
@@ -75,6 +76,12 @@ _HIDDEN_RANGES = (  # keep equal to HIDDEN_RANGES in hooks/records.ts
     (0x1BC67, 0x1BC69),
     (0x1BC7B, 0x1BC7B),
 )
+# `_hidden` looks a code point up in these two tuples: the ranges by start, so the test is one bisection, not a scan of
+# every range per character. The ranges do not overlap (a test pins that), so only the range just before a code
+# point can hold it.
+_SORTED_RANGES = tuple(sorted(_HIDDEN_RANGES))
+_RANGE_STARTS = tuple(low for low, _ in _SORTED_RANGES)
+_RANGE_ENDS = tuple(high for _, high in _SORTED_RANGES)
 _VARIATION_FIRST = 0xFE00
 _VARIATION_LAST = 0xFE0F
 _VARIATION_KEPT = frozenset("\ufe0e\ufe0f")  # the only selectors that can stay, after a base character
@@ -97,7 +104,16 @@ _KEEP, _SPACE, _JOINER, _TAG, _DROP, _VARIATION = "k", "s", "j", "t", "x", "v"
 def _hidden(char: str) -> bool:
     """Whether `char` is in the fixed list of code points that never stay: `_HIDDEN_RANGES`."""
     code = ord(char)
-    return any(low <= code <= high for low, high in _HIDDEN_RANGES)
+    at = bisect_right(_RANGE_STARTS, code) - 1
+    return at >= 0 and code <= _RANGE_ENDS[at]
+
+
+def _plain(text: str) -> bool:
+    """Whether `text` is printable ASCII only (U+0020-U+007E): the rule keeps every such character where it stands,
+    and no joiner, tag or variation selector is among them, so the per-character rule has nothing to decide. Only an
+    exact `str` counts: a non-string or a subclass (whose `isascii` or `replace` may say anything) goes through the
+    per-character rule, which gives the result and the error it always did."""
+    return type(text) is str and text.isascii() and text.isprintable()
 
 
 def _keeps(char: str) -> bool:
@@ -152,6 +168,8 @@ def _context_kept(chars: list[str], kinds: list[str]) -> list[bool]:
 def _clean_once(text: str) -> str:
     """`text` with the rule applied, not yet cut: dropped characters gone, spaces and their runs one space,
     joiners and tags only where they belong, no space at either end."""
+    if _plain(text):  # only spaces are in question: a run becomes one, none stays at either end
+        return " ".join(text.split())
     chars = list(text)
     kinds = [_kind(c) for c in chars]
     stays = _context_kept(chars, kinds)
@@ -216,6 +234,8 @@ def printable_line(text: str) -> str:
     """`text` with every character `_keeps` refuses replaced by `?`, newline and tab included: one line of
     printable characters of the same length. Unassigned code points (Cn) stay, as in a name, except the fixed
     list of a name; a variation selector stays where a name keeps it."""
+    if _plain(text):
+        return text
     chars = list(text)
     stays = _context_kept(chars, [_kind(c) for c in chars])
     return "".join(
@@ -236,6 +256,9 @@ def printable_text(text: str) -> str:
     """`text` with every character a terminal or a model could read as a command replaced by `?`: all but
     newline, tab and the ones a name may keep. It cannot stop a newline: a name is cleaned at its source. The last line of defence for output handed on (the usage-reflection
     runner), after the views have cleaned the names they print."""
+    # newline and tab stay, so they do not count; `replace` is reached for an exact `str` only
+    if type(text) is str and _plain(text.replace("\n", "").replace("\t", "")):
+        return text
     chars = list(text)
     stays = _context_kept(chars, [_kind(c) for c in chars])
     return "".join(c if c in "\n\t" or _keeps(c) or stay else "?" for c, stay in zip(chars, stays, strict=True))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The one command the usage-reflection skill runs: a bounded `agent_telemetry.py report` over this project's plugin capture.
 
-    reflect_report.py <view> [--limit N] [--since T] [--until T] [--capture PATH] [--json]
+    reflect_report.py <view> [--limit N] [--since T] [--until T] [--change-date D] [--capture PATH] [--json]
 
 Run it from the project directory. It finds the project home the way the /observer pane does (the main checkout,
 also from a linked worktree), reads only the usage-observer plugin's own capture for that home, runs one report
@@ -23,6 +23,7 @@ import re
 import stat
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
@@ -44,6 +45,7 @@ VIEWS = (
     "prompts",
     "personas",
     "friction",
+    "value",
 )
 # `personas` is the old name of `subagents`, kept so existing calls still run; it is run, and
 # printed in the `view:` line, as `subagents`.
@@ -56,6 +58,9 @@ WINDOW_VALUE_MAX = 64
 # The views that print one JSON document with `--json` (named fields, no column width; a long subagent, model or tool name is still cut at 64 characters): the report's own
 # `--json` is passed on for these only, and any other view with `--json` is refused (exit 2).
 JSON_VIEWS = ("plugins", "subagents", "personas", "skills", "sessions")
+# The one view that takes `--change-date D` (a UTC date or timestamp the report splits its sessions on), passed to the report as given.
+CHANGE_DATE_VIEWS = ("value",)
+CHANGE_DATE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})Z)?", re.ASCII)
 WINDOW_VALUE = re.compile(r"[0-9][0-9A-Za-z:.+ -]*", re.ASCII)
 MIN_PYTHON = (3, 10)
 DEFAULT_LIMIT = 5
@@ -178,6 +183,7 @@ def report_argv(
     since: str | None = None,
     until: str | None = None,
     as_json: bool = False,
+    change_date: str | None = None,
 ) -> list[str]:
     """The exact command line of the report: one fixed view, never `--all-projects`."""
     argv = [
@@ -196,6 +202,8 @@ def report_argv(
         argv += ["--since", since]
     if until is not None:
         argv += ["--until", until]
+    if change_date is not None:
+        argv += ["--change-date", change_date]
     if board is not None:
         argv += ["--board", str(board), "--scan-seconds", str(TICKETS_SCAN_BUDGET_S)]
     if as_json:
@@ -232,6 +240,23 @@ def window_bound(text: str) -> str:
     return text
 
 
+def change_date_text(text: str) -> str:
+    """An argparse `type=` for `--change-date`: exactly what the report accepts (`YYYY-MM-DD` or
+    `YYYY-MM-DDTHH:MM:SSZ`, ASCII digits, a real UTC date), so a trailing newline, full-width digits, a lowercase `t`,
+    an impossible date or an escape never reaches the report. The text is not echoed back. The same rule as the
+    report's `parse_change_date`, kept here so the runner stays stdlib-only; a test compares the two."""
+    message = "must be a UTC date such as 2026-10-15 or a UTC timestamp such as 2026-10-15T10:00:00Z, nothing else"
+    found = CHANGE_DATE.fullmatch(text)
+    if found is None:
+        raise argparse.ArgumentTypeError(message)
+    year, month, day, hour, minute, second = (int(part or 0) for part in found.groups())
+    try:
+        datetime(year, month, day, hour, minute, second)
+    except ValueError:
+        raise argparse.ArgumentTypeError(message) from None
+    return text
+
+
 def run(
     view: str,
     limit: int,
@@ -240,6 +265,7 @@ def run(
     since: str | None = None,
     until: str | None = None,
     as_json: bool = False,
+    change_date: str | None = None,
 ) -> int:
     home = project_home(cwd)
     board: Path | None = None
@@ -251,7 +277,7 @@ def run(
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
     try:
         ran = subprocess.run(
-            report_argv(view, capture, limit, board, since, until, as_json),
+            report_argv(view, capture, limit, board, since, until, as_json, change_date),
             cwd=home,
             env=env,
             capture_output=True,
@@ -278,6 +304,18 @@ def run(
     return ran.returncode
 
 
+def option_refusal(args: argparse.Namespace) -> str | None:
+    """Why the view does not take an option that was given (the caller exits 2), or None."""
+    for flag, bound in (("--since", args.since), ("--until", args.until)):
+        if bound is not None and args.view not in WINDOWED_VIEWS:
+            return f"the {args.view} view takes no {flag}; the views with a date window are {', '.join(WINDOWED_VIEWS)}"
+    if args.change_date is not None and args.view not in CHANGE_DATE_VIEWS:
+        return f"the {args.view} view takes no --change-date; the view with a change date is {', '.join(CHANGE_DATE_VIEWS)}"
+    if args.json and args.view not in JSON_VIEWS:
+        return f"the {args.view} view takes no --json; the views with a JSON form are {', '.join(JSON_VIEWS)}"
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     if sys.version_info < MIN_PYTHON:
         found = ".".join(str(part) for part in sys.version_info[:3])
@@ -299,6 +337,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--until", type=window_bound, help="only requests at or before this ISO-8601 date or time (a date is 00:00 UTC)"
     )
+    parser.add_argument(
+        "--change-date",
+        type=change_date_text,
+        help="the value view only: compare sessions before and after this UTC date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ)",
+    )
     parser.add_argument("--capture", help="the plugin capture, relative to the project home or absolute")
     parser.add_argument(
         "--json",
@@ -309,18 +352,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.view not in VIEWS:
         print(f"unknown view {args.view!r}; allowed views: {', '.join(VIEWS)}", file=sys.stderr)
         return 2
-    for flag, bound in (("--since", args.since), ("--until", args.until)):
-        if bound is not None and args.view not in WINDOWED_VIEWS:
-            print(
-                f"the {args.view} view takes no {flag}; the views with a date window are {', '.join(WINDOWED_VIEWS)}",
-                file=sys.stderr,
-            )
-            return 2
-    if args.json and args.view not in JSON_VIEWS:
-        print(
-            f"the {args.view} view takes no --json; the views with a JSON form are {', '.join(JSON_VIEWS)}",
-            file=sys.stderr,
-        )
+    refused = option_refusal(args)
+    if refused is not None:
+        print(refused, file=sys.stderr)
         return 2
     try:
         return run(
@@ -331,6 +365,7 @@ def main(argv: list[str] | None = None) -> int:
             args.since,
             args.until,
             args.json,
+            args.change_date,
         )
     except Refusal as refusal:
         print(str(refusal), file=sys.stderr)

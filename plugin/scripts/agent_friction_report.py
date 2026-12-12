@@ -34,12 +34,13 @@ from typing import TYPE_CHECKING, Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_plugin_report as pr
 import agent_tool_report as tr
+import ledger_view as lv
 import transcript_iterator as ti
-from agent_iteration_report import links_note, unreadable_note
+from agent_iteration_report import links_note, plural, unreadable_note
 from safe_name import printable_line
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Collection, Iterable, Sequence
 
     from agent_telemetry import ProjectFilter
 
@@ -160,20 +161,16 @@ def is_object(line: str) -> bool:
         return False
 
 
-def _parse_record(line: str, seen: set[bytes], data: Friction) -> dict[str, Any] | None:
-    """The JSON object of a candidate line, or none when it repeats an earlier line or is not an object (counted)."""
+def _parse_record(line: str, record: dict[str, Any] | None, seen: set[bytes], data: Friction) -> dict[str, Any] | None:
+    """The JSON object of a candidate line, or none when it repeats an earlier line or is not an object (counted).
+    `record` is the capture reader's parse of `line`, which is not parsed again."""
     digest = hashlib.blake2b(line.encode("utf-8", "replace"), digest_size=16).digest()
     if digest in seen:
         data.duplicate_lines += 1
         return None
     seen.add(digest)
-    try:
-        record = json.loads(line)
-    except (ValueError, RecursionError):
-        record = None
-    if not isinstance(record, dict):
+    if record is None:
         data.skipped_lines += 1
-        return None
     return record
 
 
@@ -196,13 +193,13 @@ def load(capture: Path, project_filter: ProjectFilter | None = None) -> Friction
     """Count the capture's hook executions and failed tool results (rotated files included)."""
     data = Friction()
     seen: set[bytes] = set()
-    for line in tr.capture_lines(capture):
+    for line, record in tr.capture_raw_entries(capture):
         # A JSON escape may spell the event name (`\\u0068ook_...`): such a line is parsed, not skipped.
         if HOOK_COMPLETE not in line and TOOL_RESULT not in line and "\\u" not in line:
-            if line.strip() and not is_object(line):  # a torn line cut before the marker is still a lost line
+            if record is None:  # a torn line cut before the marker is still a lost line
                 data.skipped_lines += 1
             continue
-        record = _parse_record(line, seen, data)
+        record = _parse_record(line, record, seen, data)
         if record is None:
             continue
         for name, attrs in tr.iter_log_events(record.get("payload")):
@@ -540,9 +537,56 @@ def transcript_lines(found: dict[str, Any], mirror_failing: int) -> list[str]:
     return out
 
 
-def format_report(report: dict[str, Any], limit: int = TABLE_LIMIT) -> str:
+LEGEND_WIDTH = 100
+LEDGER_FIGURES = (
+    "the ledger keeps failed calls per error type, API errors included, but no tool name and no hook executions"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class LedgerContext:
+    """What the view says about the ledger: the sessions the capture lacks (counted, never added), the sources of
+    the view's own sessions, and whether the view saw any session at all."""
+
+    found: lv.LedgerSessions
+    sources: dict[str, int]
+    any_session: bool
+
+
+def session_sources(data: Friction, found: Transcripts | None) -> dict[str, int]:
+    """Sessions per source label: `otel` (a hook or tool-result event of the capture), `transcript` (a transcript
+    file read); a label with no session is left out."""
+    counts = {"otel": len(data.sessions), "transcript": len(found.seen) if found else 0}
+    return {label: n for label, n in counts.items() if n}
+
+
+def legend_lines(ledger: LedgerContext | None) -> list[str]:
+    """The one `sources:` line under the scope line; none without a ledger context or without a session."""
+    if ledger is None or not ledger.sources:
+        return []
+    return [lv.sessions_legend(ledger.sources, LEGEND_WIDTH)]
+
+
+def ledger_notes(ledger: LedgerContext | None) -> list[str]:
+    """The notes about the ledger: its own status, and how many of its sessions this view does not count. Built from
+    the rows `ledger_sessions` kept (not in the capture), so a session the capture holds is never counted here."""
+    if ledger is None:
+        return []
+    found = ledger.found
+    out = []
+    status = lv.status_note(found, any_session=ledger.any_session, adds_rows=False)
+    if status:
+        out.append(status)
+    if found.rows:
+        out.append(
+            f"figures cover the capture only: {plural(len(found.rows), 'ledger session')} not counted ({LEDGER_FIGURES})"
+        )
+    return out
+
+
+def format_report(report: dict[str, Any], limit: int = TABLE_LIMIT, ledger: LedgerContext | None = None) -> str:
     scope = report["scope"]
-    out = [scope_line(scope)]
+    out = [scope_line(scope), *legend_lines(ledger)]
     if scope["blocking_executions"]:
         out.append(
             f"Blocking executions (a guard doing its job, not counted as failing): {scope['blocking_executions']}."
@@ -559,6 +603,7 @@ def format_report(report: dict[str, Any], limit: int = TABLE_LIMIT) -> str:
             f"{scope['unreadable_error_counts']} hook execution(s) had an unreadable, oversized or fractional error count "
             "and were not counted as failing"
         )
+    notes.extend(ledger_notes(ledger))
     if notes:
         out.append("note: " + "; ".join(notes) + ".")
     if report["hooks"]:
@@ -611,7 +656,10 @@ def render(
     transcript_dirs: Sequence[Path] = (),
     claude_dir: Path | None = None,
     limit: int = TABLE_LIMIT,
+    capture_sessions: Collection[str] | None = None,
 ) -> str:
+    """The report as text or JSON. `capture_sessions` (every session id the capture holds) turns the ledger on: the
+    ledger sessions the capture lacks are counted and said, never added; None leaves the ledger out."""
     data = load(capture, project_filter)
     found = None
     dirs = [d for d in transcript_dirs if d.is_dir()]
@@ -619,6 +667,17 @@ def render(
         local = pr.load_local(claude_dir or pr.claude_config_dir(), None)
         found = read_transcripts(dirs, local)
     report = build(data, found)
+    ledger = None
+    if capture_sessions is not None:
+        # Every session id the view shows: the capture's, the OTLP mirror's, a transcript read, a failed hook run.
+        raw_ids = {*capture_sessions, *data.sessions, *(found.seen | set(found.runs) if found else ())}
+        ledger = LedgerContext(
+            lv.ledger_sessions(capture, raw_ids, project_filtered=project_filter is not None),
+            session_sources(data, found),
+            bool(raw_ids),
+        )
     if as_json:
+        if ledger is not None:
+            report["ledger"] = {**lv.status_json(ledger.found), "sources": ledger.sources}
         return json.dumps(report, indent=2, allow_nan=False, ensure_ascii=True)
-    return format_report(report, limit)
+    return format_report(report, limit, ledger)

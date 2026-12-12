@@ -25,6 +25,7 @@ const MAX_REPORT_CHARS = 20000
 
 const liveAtom = atom({ plugin: 'usage-observer', key: 'live' } as const, emptyLive())
 const alertsAtom = atom({ plugin: 'usage-observer', key: 'alerts' } as const, { lines: [] as string[] })
+const lossAtom = atom({ plugin: 'usage-observer', key: 'loss' } as const, { line: undefined as string | undefined })
 const viewAtom = atom(
   { plugin: 'usage-observer', key: 'view' } as const,
   { tab: 'live', isLoading: false } as ObserverView,
@@ -48,10 +49,12 @@ function tokenLine(name: string, t: TokenTally) {
 }
 
 // The live tab as plain lines, so a test can read them without a surface.
-export function liveLines(live: LiveTotals, alertLines: readonly string[] = []): string[] {
+export function liveLines(live: LiveTotals, alertLines: readonly string[] = [], lossLine?: string): string[] {
   const total = totalTally(live.models)
   const hit = cacheHitRate(total)
-  const lines: string[] = ['Tokens by model']
+  const lines: string[] = []
+  if (lossLine !== undefined && lossLine !== '') lines.push(`Data loss  ${lossLine}`)
+  lines.push('Tokens by model')
   const models = Object.entries(live.models)
   if (models.length === 0) lines.push('  no model requests yet')
   for (const [model, t] of models) lines.push('  ' + tokenLine(model, t))
@@ -108,6 +111,10 @@ function reportCommands(root: string, paths: ProjectPaths, python: readonly stri
       title: 'Usage (agent_usage_report.py)',
       argv: [...python, '-B', `${root}/scripts/agent_usage_report.py`, '--project-root', paths.home],
     },
+    {
+      title: 'Ledger (ledger_view.py)',
+      argv: [...python, '-B', `${root}/scripts/ledger_view.py`, '--capture', paths.capture],
+    },
   ]
 }
 
@@ -115,9 +122,10 @@ export const HINT_TITLE = 'Subagent alerts'
 const HINT_PREFIX = 'hint: '
 const MAX_HINT_CHARS = 300
 const HINT_TIMEOUT_MS = 10000
-// Controls (C0, DEL, C1), line and paragraph separators, zero-width, word-joiner, BOM and bidi marks: a line the
-// pane draws must not move the cursor or reorder text.
-const UNDRAWN = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2060\u2066-\u2069\ufeff]/g
+// Anything outside printable ASCII is shown as a space: the hint is fixed English words and numbers, so an allowlist
+// drops controls, separators, zero-width, bidi and format characters, lone surrogates and look-alikes at once, and a
+// line the pane draws cannot move the cursor or reorder text. The u flag makes an astral character one match.
+const UNDRAWN = /[^\x20-\x7e]/gu
 
 // The calibration script's `--count-only` output is `key: value` lines; the one line that starts with
 // `hint: ` is the text for the pane. Output is data: cleaned, cut, and never trusted to be a string.
@@ -200,6 +208,7 @@ export function registerPanel(on: On) {
     const view = await read($, viewAtom)
     const live = await read($, liveAtom)
     const alerts = await read($, alertsAtom)
+    const loss = await read($, lossAtom)
     const columns = e.props.bodyColumns
 
     const showProject = async () => {
@@ -231,7 +240,7 @@ export function registerPanel(on: On) {
       return (
         <Box flexDirection="column">
           {tabs}
-          {liveLines(live, alerts.lines).map((line, i) => (
+          {liveLines(live, alerts.lines, loss.line).map((line, i) => (
             <Text key={`live-${i}`} dimColor={line.startsWith('  ')}>
               {line.slice(0, columns)}
             </Text>

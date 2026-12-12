@@ -102,12 +102,13 @@ export const REPORT_VIEWS: readonly string[] = [
   'prompts',
   'personas', // the old name of subagents, still accepted
   'friction',
+  'value',
 ]
 
 const PLUGIN_FILE_MAX = 128
 const PLUGIN_FILE_CHARS = /^[A-Za-z0-9._/-]+$/
 // Runner options whose next word is their value, not the view.
-const VALUE_OPTIONS: readonly string[] = ['--limit', '--since', '--until', '--capture']
+const VALUE_OPTIONS: readonly string[] = ['--limit', '--since', '--until', '--change-date', '--capture']
 
 // The plugin root as the engine reports it, or null when matching on it would be unsafe: an empty
 // root would make `/skills/` and `/scripts/` match anywhere, and a backslash means another form.
@@ -152,7 +153,7 @@ const RUNNER_WORDS_MAX = 32
 
 // A Bash command that runs <root>/scripts/reflect_report.py: every allowed view it names, in order, one
 // per whole-word occurrence of the runner. For each occurrence, the first word after it, up to ; & | or a
-// newline, that is not an option or the value of --limit, --since, --until or --capture; recorded only
+// newline, that is not an option or the value of --limit, --since, --until, --change-date or --capture; recorded only
 // when it is one of REPORT_VIEWS. Nothing else of the command.
 function reportViewNames(command: unknown, root: string | undefined): string[] {
   const base = usableRoot(root)

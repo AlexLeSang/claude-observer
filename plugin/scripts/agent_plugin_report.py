@@ -45,12 +45,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tool_report as tr
 import regular_file as rf
 import transcript_iterator as ti
-from agent_iteration_report import with_unreadable
+from agent_iteration_report import plugin_id_name, with_unreadable
 from agent_usage_report import first_key, instant_key
 from safe_name import printable_line
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Callable, Iterator, Mapping
 
     from agent_telemetry import ProjectFilter
 
@@ -211,16 +211,19 @@ def _str(value: object) -> str | None:
     return None if value is None else str(value)
 
 
-def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> PluginEvents:
-    """Every event of interest that passes `project_filter`."""
+def event_fold(
+    project_filter: ProjectFilter | None = None,
+) -> tuple[Callable[[dict[str, Any]], None], Callable[[int], PluginEvents]]:
+    """`(take, finish)`: `take(record)` files one capture record; `finish(unreadable)` returns the events, with the
+    count of capture lines that were not JSON objects. Lets one read of the capture feed several reports."""
     events = PluginEvents()
-    skipped = tr.Skipped()
-    for record in tr.capture_records(capture, skipped):
+
+    def take(record: dict[str, Any]) -> None:
         if "payload" not in record:
             if record.get("source") == "mod":
                 events.native_lines += 1
                 _take_native(events, record, project_filter)
-            continue
+            return
         for name, attrs in tr.iter_log_events(record.get("payload")):
             if name not in EVENTS:
                 continue
@@ -240,8 +243,21 @@ def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> P
             if session is not None:
                 events.sessions.add(session)
             _take(events, name, attrs, session)
-    events.unreadable = skipped.lines
-    return _set_apart_idle(events)
+
+    def finish(unreadable: int) -> PluginEvents:
+        events.unreadable = unreadable
+        return _set_apart_idle(events)
+
+    return take, finish
+
+
+def load_events(capture: Path, project_filter: ProjectFilter | None = None) -> PluginEvents:
+    """Every event of interest that passes `project_filter`."""
+    take, finish = event_fold(project_filter)
+    skipped = tr.Skipped()
+    for record in tr.capture_records(capture, skipped):
+        take(record)
+    return finish(skipped.lines)
 
 
 def _set_apart_idle(events: PluginEvents) -> PluginEvents:
@@ -419,7 +435,7 @@ def _read_json(path: Path, *, own_file: bool = False) -> Any:
 
 
 def _plugin_name(plugin_id: str) -> str:
-    return plugin_id.split("@", 1)[0]
+    return plugin_id_name(plugin_id)
 
 
 def _has_hook(block: object) -> bool:

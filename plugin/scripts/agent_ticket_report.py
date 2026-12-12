@@ -104,8 +104,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ledger_view as lv
 import transcript_iterator as ti
-from agent_iteration_report import format_table, plural, unreadable_notes, with_unreadable
+from agent_iteration_report import format_table, plural, unreadable_notes
 from agent_session_report import Capture, Request, Session, Spawn, event_prompts
 from agent_session_report import build_report as build_session_report
 from agent_usage_report import instant_key
@@ -1284,7 +1285,7 @@ LEGEND = [
     "  session, attributed by its task/<id>- branch or ticket commits only, never its prompt);",
     "  status needs --board <kanban dir>",
     "  ('?' otherwise); models and effort = of loop requests, most used first; (unattributed) holds every",
-    "  session or run that nothing matched, so the total equals report --sessions, split into interactive,",
+    "  session or run that nothing matched, so the total covers the capture only, split into interactive,",
     "  sdk, no transcript (none was found: check --project-dir) and plain (unattributed), an sdk transcript naming nothing",
 ]
 
@@ -1391,17 +1392,77 @@ def window_label(since: datetime | None, until: datetime | None, since_raw: str 
 def _legend(window: str) -> list[str]:
     if not window:
         return LEGEND
-    # A windowed total is not report --sessions: it covers the requests inside the window only.
+    # A windowed total covers the requests inside the window only.
     return [
-        line.replace("so the total equals report --sessions,", "so the total covers the window's requests,")
+        line.replace(
+            "so the total covers the capture only,",
+            "so the total covers the window's requests,",
+        )
         for line in LEGEND
     ]
 
 
-def format_report(report: TicketReport, limit: int | None = None, window: str = "", undated: int = 0) -> str:
+LEDGER_FIGURES = (
+    "the ledger keeps per session its cost, requests, iterations, first and last stamp, models and efforts, but no "
+    "ticket, branch, phase or review verdict, so it cannot place a session on a ticket, and the view adds none of "
+    "its figures"
+)
+LEGEND_WIDTH = 100
+SOURCE_LABELS = ("otel", "plugin")
+
+
+@dataclasses.dataclass(frozen=True)
+class LedgerContext:
+    """What the view knows about the rollup ledger: the ledger sessions the capture lacks (counted, never added) and
+    the raw sessions per source label (`otel`, `plugin`) for the legend line."""
+
+    found: lv.LedgerSessions
+    sources: dict[str, int] = dataclasses.field(default_factory=dict)
+
+
+def session_sources(capture: Capture) -> dict[str, int]:
+    """Sessions of `capture` per source label: `otel` when it holds an `api_request` event of the session, else
+    `plugin` (native steps only)."""
+    eventful = {r.session for r in capture.requests}
+    counts = Counter(
+        "otel" if s in eventful else "plugin" for s in {r.session for r in [*capture.requests, *capture.steps]}
+    )
+    return {label: counts[label] for label in SOURCE_LABELS if counts[label]}
+
+
+def _ledger_notes(report: TicketReport, ledger: LedgerContext | None) -> list[str]:
+    """The Notes lines about the ledger, built from the rows `ledger_sessions` kept (in the window, not in the
+    capture), so a window never counts a session it cut."""
+    if ledger is None:
+        return []
+    found = ledger.found
+    out = []
+    status = lv.status_note(found, any_session=bool(report.rows), adds_rows=False)
+    if status:
+        out.append(f"  {status}")
+    if found.rows:
+        out.append(
+            f"  figures cover the capture only: {plural(len(found.rows), 'ledger session')} not counted "
+            f"({LEDGER_FIGURES})"
+        )
+    return out
+
+
+def format_report(
+    report: TicketReport,
+    limit: int | None = None,
+    window: str = "",
+    undated: int = 0,
+    ledger: LedgerContext | None = None,
+) -> str:
     rows = report.rows
     if not rows:
-        return with_unreadable("No model requests found.", report.unreadable, 0, report.symlinked)
+        empty = [*unreadable_notes(report.unreadable, 0, report.symlinked), *_ledger_notes(report, ledger)]
+        return (
+            "\n\n".join(["No model requests found.", "\n".join(["Notes", *empty])])
+            if empty
+            else "No model requests found."
+        )
     cap = limit or DEFAULT_TICKET_LIMIT
     attributed = [r for r in rows if not is_unattributed(r.ticket)]
     shown = attributed[-cap:]
@@ -1413,7 +1474,12 @@ def format_report(report: TicketReport, limit: int | None = None, window: str = 
         f"; {plural(hidden, 'ticket')} not shown (showing the newest, highest ids), raise --limit" if hidden > 0 else ""
     )
     covers = f"total covers every session in the window ({window})" if window else "total covers every session"
-    blocks = [[f"Per-ticket summary (one row per ticket, by ticket id{older}; {covers})", *table, *_legend(window)]]
+    sources = []
+    if ledger is not None and ledger.sources:
+        sources = ["  " + lv.sessions_legend(ledger.sources, LEGEND_WIDTH)]
+    blocks = [
+        [f"Per-ticket summary (one row per ticket, by ticket id{older}; {covers})", *table, *sources, *_legend(window)]
+    ]
     notes = []
     if report.not_scanned:
         total = report.scanned + report.not_scanned
@@ -1437,6 +1503,7 @@ def format_report(report: TicketReport, limit: int | None = None, window: str = 
     if report.no_transcripts:
         notes.append("  no transcript directory for this project: every session is unattributed")
     notes += unreadable_notes(report.unreadable, 0, report.symlinked)
+    notes += _ledger_notes(report, ledger)
     if notes:
         blocks.append(["Notes", *notes])
     return "\n\n".join("\n".join(block) for block in blocks)

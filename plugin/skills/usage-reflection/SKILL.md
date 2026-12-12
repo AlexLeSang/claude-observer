@@ -21,7 +21,7 @@ For "this week", "since Monday" or any other period, add `--since T` and/or `--u
 
 | Question | Views | Read |
 | --- | --- | --- |
-| Where did spend or quota go, which session, subagent, model or ticket; which prompts cost the most (subagents they dispatched counted); which sessions carry a decision hint or cache misses (the blocks under `sessions`; subagent misses matched by token counts are a lower bound); what the last 7 days looked like | `sessions`, `subagents`, `models`, `tickets` (only if the project has a kanban board), `prompts`, `digest` | `${CLAUDE_PLUGIN_ROOT}/skills/usage-reflection/references/spend.md` |
+| Where did spend or quota go, which session, subagent, model or ticket; which prompts cost the most (subagents they dispatched counted); which sessions carry a decision hint or cache misses (the blocks under `sessions`; subagent misses matched by token counts are a lower bound); what the last 7 days looked like; what failed calls, repeated failing calls, interrupted turns and the permission mode look like beside a session's cost, and how sessions before and after a date compare (friction, not quality) | `sessions`, `subagents`, `models`, `tickets` (only if the project has a kanban board), `prompts`, `digest`, `value` | `${CLAUDE_PLUGIN_ROOT}/skills/usage-reflection/references/spend.md` |
 | Context fill, compaction, what is loaded before the first prompt | `context`, `fixed-context` | `${CLAUDE_PLUGIN_ROOT}/skills/usage-reflection/references/context.md` |
 | Plugin, skill or hook overhead; which hook fails, which tool error keeps recurring | `skills`, `plugins`, `friction` | `${CLAUDE_PLUGIN_ROOT}/skills/usage-reflection/references/overhead.md` |
 

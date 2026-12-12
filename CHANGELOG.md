@@ -6,6 +6,94 @@ All notable changes to the `usage-observer` plugin. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-12
+
+History that outlives the capture, per-session friction next to cost, a warning before data is deleted, and
+much faster report views on a large capture. No record shape was removed or changed: existing captures keep
+working. Rotated captures are now kept for 365 days and up to 100 files; the `retentionDays` and `backups` options
+set both.
+
+### Added
+
+- The doctor reads the `retentionDays` and `backups` options from the settings files, prints an `options` line, and
+  says when a saved value is not a whole number from 0 to 36500 and the default is used instead; its disk and data-loss
+  lines use the values the plugin uses.
+- `report --value`: per session, failed calls per 100 by kind, repeated failing calls, interrupted turns (native
+  `turn` records) and a permission-mode label beside its cost, grouped by model, subagent type and size band, with the
+  caveat (friction, not quality), no score, and matched, cost-only and signals-only counts on every run. `--json`
+  prints one document; `--change-date D` (UTC) compares sessions before and at or after a date with median and spread
+  per side, excluding sessions that span it and printing `too few` under 5. The `usage-reflection` skill cites it.
+- A rollup ledger, `agent-telemetry.rollup.jsonl` next to the capture: one row per session of names and counts
+  only (models, efforts, subagent types, plugins, the error types of failed calls, token and request counts, cost, UTC times),
+  kept after the capture is deleted. The plugin folds each written batch into it and closes a session's row at
+  session end; `rollup_ledger.py backfill` builds rows for the sessions still in the capture (the data-loss warning
+  names the command; plugin README, "Keeping history"). A batch that finds the ledger lock busy is spooled and folded by
+  the next flush instead of dropped. Closed weeks are
+  folded into weekly buckets of exact sums. The file is 0600 and kept out of git like the capture.
+- `report --sessions` also lists sessions whose capture records are gone, read from the rollup ledger. Each row
+  in `--json` names its `source` (`otel`, `plugin` or `ledger`), the text prints one `sources:` line, and an
+  unreadable ledger says `ledger unavailable` instead of an empty history. A ledger row now stores its session's
+  project label, so `--project` adds that project's ledger sessions and counts the unlabelled older ones it leaves out.
+  A ledger row also stores, per model and effort, the loop iterations, output tokens, cost and stop reasons; `report
+  --models` reads the requests, cost and tokens of each pair for the ledger sessions the capture lacks and prints them
+  as a separate "Ledger floor" block, never added to its tables; no report reads the rest yet.
+- `report --digest` also counts sessions whose capture records are gone, read from the rollup ledger, and closes its
+  totals with one `sources:` line. A figure a ledger row does not hold prints `-`, never 0. Under `--project` no
+  ledger row is added.
+- `report --models`, `--subagents`, `--tickets`, `--tools`, `--friction` and `--reasoning` each print one note under
+  the table when the ledger holds sessions the view cannot count: `figures cover the capture only: N ledger sessions
+  not counted`, with what a ledger row lacks for that view (`--reasoning` says capture and transcripts). Nothing is
+  added to their figures. `--subagents` and `--friction` carry the same count in a `ledger` object in `--json`.
+  Sessions a transcript already shows are not counted as missing.
+- The `/observer` pane's Project tab and the doctor carry one `ledger:` line: the number of sessions in the rollup
+  ledger and the oldest day, or `ledger unavailable` when the file is absent or unreadable. The doctor's line is
+  `info`, never a failure.
+- Every report view that reads sessions ends with the same `sources:` legend wording, or `sources: mixed (see
+  --json)` when the full line would be wider than the table.
+- A data-loss warning: the doctor's `data-loss` line, a notice at session start (shown at most once a day) and one
+  `Data loss` line on the `/observer` pane say when less than 10 days are left before Claude Code deletes the oldest
+  transcript, or the capture deletes its oldest file by age or by the file cap, and the sessions in it are not all in
+  the rollup ledger. It names the fix (raise `cleanupPeriodDays`, `retentionDays` or `backups`, or run the rollup
+  backfill). When no settings file sets `cleanupPeriodDays`, Claude Code deletes transcripts after 30 days, and the
+  warning counts at 30 and says so; a setting it cannot read gives an `unknown` line, not a guess. Data the ledger
+  already holds gets a softer line: detail is lost, not history. It prints no path or session id and deletes nothing.
+- Plugin options `retentionDays` (default 365, `0` for no age limit) and `backups` (default 100, `0` for no cap).
+- The doctor prints a `disk` line: disk use at the last 7 days' write rate, and whether the age limit or the
+  rotated-file cap deletes first.
+
+### Fixed
+
+- `report --sessions --project <name>` keeps a history row that has no project label when the project's own
+  transcripts hold that session, as it already did for a live data point; it used to leave such a row out.
+- The ledger writer removes the `.writing-<token>` temp files that killed rewrites left behind, once they are older
+  than 10 minutes, while it holds the ledger lock; a flush no longer loads the report modules it does not use.
+- Report views on a large capture are much faster; at 1 GB and more they timed out at 300 s. Loading a capture
+  file is about 7 times faster: text that is plain printable ASCII skips the per-character cleaning, and the check for invisible
+  code points is a binary search. Each capture line is now parsed once instead of twice, `--unused` reads the
+  capture once instead of five times, and a windowed `--digest` reads it once instead of twice. The output is the
+  same, except for the line below.
+- A windowed `report --digest` prints the true `project filter: ... kept` counts. 0.8.0 read the capture twice and
+  printed every count doubled.
+- `report --context` no longer slows down with the square of the number of compactions: each compaction finds the
+  request after it by a binary search instead of a scan of every request. The output is the same.
+- The plugin report and the You-should-know check in `--iterations` split a plugin id at its last `@`, as the ledger
+  does; a name part that holds an `@` shows as `?` instead of an address's local part.
+- A capture rotation suffix longer than 18 digits is ignored instead of crashing the capture readers.
+- The `/observer` pane's alert hint shows printable ASCII only: any other character becomes a space.
+- A session's last flush with no time left for the ledger keeps its batch for the next flush instead of dropping
+  it, so the session still closes as ended. `rollup_ledger.py backfill` exits 1 when it wrote nothing, and a capture
+  path whose directory does not exist no longer creates that directory.
+- The ledger writer caps its running sums so a very large total no longer makes it drop an open session, and
+  `rollup_ledger.py backfill` keeps sessions that only have a transcript, with no capture file.
+- `report --value` counts a torn capture line once, and its per-session failure rate counts only the calls
+  that were counted (not denied ones), so a row and its group row agree.
+
+### Changed
+
+- Rotated capture files are kept for 365 days (was 90) and up to 100 files (was 60), about 10.5 GB at most.
+- Every flush, not only the final one, passes the appender the time it has left for its git-exclude and ledger
+  steps, so neither can outlast the plugin's append timeout.
+
 ## [0.8.0] - 2026-12-03
 
 A per-project spend budget with an alert on the cache line, new views and `--json` output for the model to read,
