@@ -5,8 +5,8 @@ skill's model table (cached 2026-09-25), corrected and extended against the offi
 pricing page https://platform.claude.com/docs/en/about-claude/pricing.md, retrieved
 2026-10-15 (the operator chose
 the page's figures, 2026-10-15); the Fable 5.2 and Mythos 5.2 rows from the same page, retrieved
-2026-11-09. Cache reads are $0.20 on Fable 5.2 and Mythos 5.2 and $0.25 on Fable 5.1 and
-Mythos 5.1 (0.025x input), $1.00 on Fable 5 and Mythos 5, $0.20 on Opus 5.5 and Sonnet 5, $0.10 on Sonnet 5.5
+2026-11-09, and the Opus 5.6 and Sonnet 5.6 rows, retrieved 2026-12-26. Cache reads are $0.20 on Fable 5.2 and Mythos 5.2 and $0.25 on Fable 5.1 and
+Mythos 5.1 (0.025x input), $1.00 on Fable 5 and Mythos 5, $0.20 on Opus 5.6, Opus 5.5 and Sonnet 5, $0.10 on Sonnet 5.6 and Sonnet 5.5
 (0.05x input; it was $0.20 here before), and 0.1x input elsewhere
 (Mythos is priced as Fable, Opus 4.6 as Opus 4.7). An id
 matches a row only when it is the row's id, optionally with a `-YYYYMMDD` snapshot
@@ -50,7 +50,7 @@ reasoning reports apply `speed_factor`, the cache-miss report applies `speed_mul
 
 Fast mode: a message whose `usage.speed` is exactly `"fast"` on a model in
 `FAST_MODE_MODELS` costs `FAST_MODE_FACTOR` x the standard price for every token kind
-(pricing and fast-mode pages: Fable 5.2 and Mythos 5.2 $16 / $80, Opus 5.5 $8 / $40,
+(pricing and fast-mode pages: Fable 5.2 and Mythos 5.2 $16 / $80, Opus 5.6 and Opus 5.5 $8 / $40,
 Opus 5 and Opus 4.8 $10 / $50 per MTok, 2x each; Opus 5 and 4.8 are a research preview on
 the first-party API only). The fast-mode page says "Prompt caching multipliers apply on top of fast mode pricing"
 (retrieved 2026-11-10) but lists no per-kind fast cache figure, so the 2x is applied to every kind, cache reads and
@@ -95,6 +95,7 @@ MODEL_PRICES: Final[tuple[PriceRow, ...]] = (
     PriceRow("claude-mythos-5-2", 8.00, 0.20),
     PriceRow("claude-mythos-5-1", 10.00, 0.25),
     PriceRow("claude-mythos-5", 10.00, 1.00),
+    PriceRow("claude-opus-5-6", 4.00, 0.20),
     PriceRow("claude-opus-5-5", 4.00, 0.20),
     PriceRow("claude-opus-5", 5.00, 0.50),
     PriceRow("claude-opus-4-8", 5.00, 0.50),
@@ -103,6 +104,7 @@ MODEL_PRICES: Final[tuple[PriceRow, ...]] = (
     PriceRow("claude-opus-4-5", 5.00, 0.50),
     PriceRow("claude-opus-4-1", 15.00, 1.50),
     PriceRow("claude-opus-4", 15.00, 1.50),
+    PriceRow("claude-sonnet-5-6", 2.00, 0.10),
     PriceRow("claude-sonnet-5-5", 2.00, 0.10),
     PriceRow("claude-sonnet-5", 2.00, 0.20),
     PriceRow("claude-sonnet-4-6", 3.00, 0.30),
@@ -115,7 +117,14 @@ MODEL_PRICES: Final[tuple[PriceRow, ...]] = (
 
 # Models with fast mode (`speed: "fast"`), by table id; matched like any other id.
 FAST_MODE_MODELS: Final[frozenset[str]] = frozenset(
-    {"claude-fable-5-2", "claude-mythos-5-2", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"}
+    {
+        "claude-fable-5-2",
+        "claude-mythos-5-2",
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+        "claude-opus-5",
+        "claude-opus-4-8",
+    }
 )
 FAST_MODE_FACTOR: Final[float] = 2.0  # fast-mode price, x the standard price of every token kind
 WEB_SEARCH_USD: Final[float] = 0.01  # one web search request ($10 per 1,000)

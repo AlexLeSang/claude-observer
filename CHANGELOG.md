@@ -6,6 +6,27 @@ All notable changes to the `usage-observer` plugin. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-27
+
+Prices for Claude Opus 5.6 and Claude Sonnet 5.6, and a crash of `report --value` inside a running session. The report
+views price when they run, so usage you already recorded on these models is priced as soon as you update.
+
+One stored figure needs care: `quota_readings.py add` saves a price-weighted total with each reading, and 0.9.0 left the
+5.6 models out of it. If you recorded readings in a week with 5.6 usage, the quota points and forecast of that week can
+be wrong after the update. Delete those lines from `~/.claude/observer/quota-readings.jsonl` and record them again with
+the same percentages and reset and `--ts` set to the original time (the transcripts must still be on disk), or take two
+new readings next week.
+
+### Fixed
+
+- Claude Opus 5.6 and Claude Sonnet 5.6 had no price row. The usage, reasoning, skill-overhead, quota-share and
+  cache-miss figures left their requests out, so totals that include them were too low, and the cache line showed `$?`
+  as the cold-return price. Both are now priced at the published rates (the same as the 5.5 models), and Opus 5.6 in
+  fast mode at twice the standard rate.
+- `report --value` no longer ends with a traceback when a record is added to the capture while it is read, as happens
+  inside a running session. The counts on its `project filter:` line are smaller: a second read that counted native
+  tool records again is gone.
+
 ## [0.9.0] - 2026-12-12
 
 History that outlives the capture, per-session friction next to cost, a warning before data is deleted, and

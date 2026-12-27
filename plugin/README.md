@@ -64,7 +64,7 @@ only released versions). To follow releases only, or to pin one, add a ref after
 
 ```bash
 claude plugin marketplace add alexlesang/claude-observer#stable
-claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.9.0
+claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.9.1
 ```
 
 Update with `claude plugin update usage-observer@usage-observer`, then `/reload-plugins`.

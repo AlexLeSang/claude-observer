@@ -33,7 +33,7 @@ import dataclasses
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_iteration_report as ir
@@ -127,21 +127,16 @@ def _session_id(value: object) -> str | None:
     return text_of(value, cut=False)
 
 
+def _iteration_call(record: dict[str, Any], call: ir.Call) -> ir.Call:
+    return call if _session_id(record.get("session")) is not None else dataclasses.replace(call, session="")
+
+
 def load_iteration_capture(capture: Path, project_filter: ProjectFilter | None = None) -> ir.Capture:
     """`ir.load_capture` with the same session-id rule as `_session_id`: a native `tool` record whose session
     is not a non-empty string is read by the iteration reader as the text of its value, so its call is given an
-    empty session here and counts as unattributed, never matched to a session by the text of a number."""
-    out = ir.load_capture(capture, project_filter)
-    raw = [
-        r.get("session")
-        for r in tr.capture_records(capture, tr.Skipped())
-        if r.get("kind") == "tool" and _keeps(project_filter, r.get("session"))
-    ]
-    out.native_calls = [
-        c if _session_id(s) is not None else dataclasses.replace(c, session="")
-        for c, s in zip(out.native_calls, raw, strict=True)
-    ]
-    return out
+    empty session here and counts as unattributed, never matched to a session by the text of a number. One read:
+    the capture may grow while it is read."""
+    return ir.load_capture(capture, project_filter, _iteration_call)
 
 
 def _keeps(project_filter: ProjectFilter | None, session: object) -> bool:

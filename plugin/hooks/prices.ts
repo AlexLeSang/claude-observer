@@ -24,6 +24,7 @@ const MODEL_PRICES: readonly PriceRow[] = [
   { model: 'claude-mythos-5-2', input: 800 },
   { model: 'claude-mythos-5-1', input: 1000 },
   { model: 'claude-mythos-5', input: 1000 },
+  { model: 'claude-opus-5-6', input: 400 },
   { model: 'claude-opus-5-5', input: 400 },
   { model: 'claude-opus-5', input: 500 },
   { model: 'claude-opus-4-8', input: 500 },
@@ -32,6 +33,7 @@ const MODEL_PRICES: readonly PriceRow[] = [
   { model: 'claude-opus-4-5', input: 500 },
   { model: 'claude-opus-4-1', input: 1500 },
   { model: 'claude-opus-4', input: 1500 },
+  { model: 'claude-sonnet-5-6', input: 200 },
   { model: 'claude-sonnet-5-5', input: 200 },
   { model: 'claude-sonnet-5', input: 200 },
   { model: 'claude-sonnet-4-6', input: 300 },
@@ -46,6 +48,7 @@ const MODEL_PRICES: readonly PriceRow[] = [
 const FAST_MODE_MODELS: ReadonlySet<string> = new Set([
   'claude-fable-5-2',
   'claude-mythos-5-2',
+  'claude-opus-5-6',
   'claude-opus-5-5',
   'claude-opus-5',
   'claude-opus-4-8',

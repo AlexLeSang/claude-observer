@@ -222,6 +222,10 @@ def _native_call(record: dict[str, Any], order: int) -> Call:
     )
 
 
+def _as_read(_record: dict[str, Any], call: Call) -> Call:
+    return call
+
+
 def _api_request(attrs: dict[str, Any]) -> Request:
     source = text_of(attrs.get("query_source"), NO_SOURCE)
     cost = tr.as_cost(attrs.get("cost_usd"))
@@ -294,7 +298,12 @@ def _load_api_request(out: Capture, attrs: dict[str, Any]) -> None:
 
 
 def _load_native(
-    out: Capture, record: dict[str, Any], kind: str, order: int, project_filter: ProjectFilter | None
+    out: Capture,
+    record: dict[str, Any],
+    kind: str,
+    order: int,
+    project_filter: ProjectFilter | None,
+    adjust_call: Callable[[dict[str, Any], Call], Call],
 ) -> int:
     """Add a native `step`/`tool` record unless the filter drops its session; the new record order."""
     if project_filter is not None and not project_filter.keep({"session.id": record.get("session")}):
@@ -303,7 +312,7 @@ def _load_native(
     if kind == "step":
         out.steps.append(_native_step(record))
     else:
-        out.native_calls.append(_native_call(record, order))
+        out.native_calls.append(adjust_call(record, _native_call(record, order)))
     return order
 
 
@@ -325,9 +334,14 @@ def _load_events(out: Capture, record: dict[str, Any], order: int, project_filte
     return order
 
 
-def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> Capture:
+def load_capture(
+    capture: Path,
+    project_filter: ProjectFilter | None = None,
+    adjust_call: Callable[[dict[str, Any], Call], Call] = _as_read,
+) -> Capture:
     """Native `step`/`tool` records and `api_request`/`tool_result` events that
-    pass `project_filter`; native records are filtered by their session."""
+    pass `project_filter`; native records are filtered by their session. `adjust_call`
+    may change the call built from a kept `tool` record."""
     out = Capture()
     order = 0
     skipped = tr.Skipped()
@@ -336,7 +350,7 @@ def load_capture(capture: Path, project_filter: ProjectFilter | None = None) -> 
         if kind in (PLUGIN_SET, PLUGIN_REGISTER):
             _load_plugin_record(out, record, project_filter)
         elif kind in ("step", "tool"):
-            order = _load_native(out, record, kind, order, project_filter)
+            order = _load_native(out, record, kind, order, project_filter, adjust_call)
         else:
             order = _load_events(out, record, order, project_filter)
     out.unreadable = skipped.lines

@@ -37,7 +37,7 @@ Without a ref, `marketplace add` follows the repository's default branch, `stabl
 versions only (`main` is development). To pin a release or pick a branch, add a ref after `#`:
 
 ```bash
-claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.9.0
+claude plugin marketplace add alexlesang/claude-observer#usage-observer--v0.9.1
 ```
 
 Update with `claude plugin update usage-observer@usage-observer`, then `/reload-plugins`.

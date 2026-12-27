@@ -40,7 +40,7 @@ message's prompt length: input + cache read + cache writes (model_prices.py). Ca
 `usage.cache_creation` split: 1.25 for 5-minute writes, 2 for 1-hour writes. A
 write the split does not cover (no split in the usage block) is priced at 1.25
 and counted under "Cache writes without a TTL split", so the totals are a lower
-bound while that section is present. A fast-mode message (`usage.speed` "fast", Fable 5.2, Mythos 5.2, Opus 5.5 / 5 / 4.8) weighs 2x and each
+bound while that section is present. A fast-mode message (`usage.speed` "fast", Fable 5.2, Mythos 5.2, Opus 5.6 / 5.5 / 5 / 4.8) weighs 2x and each
 web search request adds 5000 (model_prices.py). A model the table lacks (an older
 model, a future id, a missing model) is never guessed at: its messages are
 counted apart as "unpriced models" (requests and raw tokens per model id) and
